@@ -1,0 +1,21 @@
+{
+  "name": "win2claude",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "lint": "eslint .",
+    "test": "node --test",
+    "test:strict": "npm run lint && node --test && node scripts/check-capture-redaction.mjs",
+    "start": "node src/server.js",
+    "check:redaction": "node scripts/check-capture-redaction.mjs",
+    "e2e:claude-code": "node --test test/claude-code-e2e.test.js",
+    "wind:bisect403": "node scripts/wind-bisect-403.mjs"
+  },
+  "devDependencies": {
+    "eslint": "^9.0.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

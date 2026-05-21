@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>win2claude Console</title>
+  <link rel="stylesheet" href="/dashboard/styles.css">
+</head>
+<body>
+  <div class="shell">
+    <aside class="side">
+      <div class="brand">
+        <div class="mark">W</div>
+        <div>
+          <div class="brand-title">win2claude</div>
+          <div class="brand-sub">Windsurf backend</div>
+        </div>
+      </div>
+      <nav class="nav">
+        <button class="active" type="button"><span>+</span><span>账号</span></button>
+      </nav>
+    </aside>
+
+    <main class="main">
+      <div class="topbar">
+        <div>
+          <h1>账号</h1>
+          <div class="status-line" id="runtime">loading</div>
+        </div>
+        <div class="actions">
+          <button class="btn" id="probe-all" type="button">探测全部</button>
+          <button class="btn" id="refresh-credits" type="button">刷新余额</button>
+          <button class="btn icon" id="refresh" type="button" title="刷新">R</button>
+        </div>
+      </div>
+
+      <div class="grid">
+        <section class="panel">
+          <div class="panel-head">
+            <div class="panel-title">登录导入</div>
+          </div>
+          <div class="panel-body">
+            <form id="import-form">
+              <div class="field">
+                <div class="label"><span>Windsurf 账号</span><span>Email</span></div>
+                <input id="email" type="email" autocomplete="username" placeholder="you@example.com">
+              </div>
+              <div class="field">
+                <div class="label"><span>密码</span><span>Password</span></div>
+                <input id="password" type="password" autocomplete="current-password">
+              </div>
+              <button class="btn primary" id="submit" type="submit"><span>+</span><span>登录并导入</span></button>
+              <div class="message" id="message"></div>
+            </form>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <div class="panel-title">列表</div>
+          </div>
+          <div class="panel-body">
+            <div class="summary">
+              <div class="metric">
+                <div class="metric-value" id="total">0</div>
+                <div class="metric-label">全部</div>
+              </div>
+              <div class="metric">
+                <div class="metric-value" id="active">0</div>
+                <div class="metric-label">可用</div>
+              </div>
+              <div class="metric">
+                <div class="metric-value" id="error">0</div>
+                <div class="metric-label">异常</div>
+              </div>
+              <div class="metric">
+                <div class="metric-value" id="available-models">0</div>
+                <div class="metric-label">可用模型</div>
+              </div>
+            </div>
+            <div class="models-band">
+              <div class="metric">
+                <div class="metric-label">代理支持</div>
+                <div class="model-list mono" id="supported-models">-</div>
+              </div>
+              <div class="metric">
+                <div class="metric-label">账号可用</div>
+                <div class="model-list mono" id="account-models">-</div>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>标签</th>
+                    <th>方式</th>
+                    <th>状态</th>
+                    <th>层级</th>
+                    <th>余额</th>
+                    <th>模型</th>
+                    <th>Key</th>
+                    <th>添加时间</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody id="accounts">
+                  <tr><td class="empty" colspan="10">loading</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script type="module" src="/dashboard/main.js"></script>
+</body>
+</html>
