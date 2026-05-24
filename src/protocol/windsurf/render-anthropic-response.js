@@ -240,7 +240,7 @@ function requiresBufferedStreamSemantics(requestIR = null) {
     requestIR?.stop_sequences?.length
     || assistantPrefillText(requestIR)
     || ['any', 'tool'].includes(requestIR?.tool_choice?.type)
-    || ((requestIR?.tools || []).length && requestIR?.tool_choice)
+    || (requestIR?.tools || []).length
   );
 }
 

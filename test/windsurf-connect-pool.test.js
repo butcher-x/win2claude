@@ -382,6 +382,50 @@ describe('Windsurf Connect pool backend', () => {
     assert.equal(message.stop_sequence, 'STOP');
   });
 
+  it('keeps stream=true tool requests buffered and translates tool arguments', async () => {
+    const backend = createWindsurfConnectPoolBackend({
+      accounts: [activeAccount()],
+      async fetchImpl() {
+        return connectResponse([
+          chatPayload([
+            writeMessageField(6, Buffer.concat([
+              writeStringField(1, 'toolu_run'),
+              writeStringField(2, 'run_command'),
+              writeStringField(3, '{"CommandLine":"pwd","Blocking":true,"SafeToAutoRun":true}'),
+            ])),
+            writeVarintField(5, 10),
+          ]),
+        ]);
+      },
+    });
+
+    const request = baseBody({
+      stream: true,
+      tools: [{
+        name: 'Bash',
+        input_schema: {
+          type: 'object',
+          properties: { command: { type: 'string' } },
+          required: ['command'],
+          additionalProperties: false,
+        },
+      }],
+    });
+    const result = await backend.messages({ body: request, ir: irLike(request), requestId: 'req_tool_buffered' });
+    const writable = writableCollector();
+    await result.handler(writable);
+    const message = reconstructAnthropicStream(parseAnthropicSse(writable.text()));
+
+    assert.equal(result.kind, 'stream-handler');
+    assert.equal(result.meta.stream_mode, 'buffered_for_semantics');
+    assert.deepEqual(message.content, [{
+      type: 'tool_use',
+      id: 'toolu_run',
+      name: 'Bash',
+      input: { command: 'pwd' },
+    }]);
+  });
+
   it('retries another account when a Connect trailer returns a retryable upstream error', async () => {
     const first = activeAccount({ id: 'acc_bad' });
     const second = activeAccount({ id: 'acc_good', jwt: 'jwt.good' });

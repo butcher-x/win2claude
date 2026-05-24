@@ -338,6 +338,16 @@ describe('Windsurf events to Anthropic response renderer', () => {
     }]);
   });
 
+  it('marks tool requests as requiring the buffered renderer', () => {
+    const renderer = createAnthropicSseDeltaRenderer({
+      requestIR: baseRequestIR({
+        tools: [{ name: 'Read', input_schema: { type: 'object', properties: {} } }],
+      }),
+    });
+
+    assert.equal(renderer.requiresBuffer, true);
+  });
+
   it('marks global stream semantics as requiring the buffered renderer', () => {
     const renderer = createAnthropicSseDeltaRenderer({
       requestIR: baseRequestIR({
