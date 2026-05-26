@@ -109,6 +109,7 @@ export function requestIRDebugTrace(ir) {
     stream: ir.stream,
     present_fields: ir.present_fields,
     headers: ir.headers,
+    metadata: ir.metadata || null,
     mapping_count: ir.mappings?.length || 0,
     mappings: ir.mappings || [],
     validation: ir.validation,

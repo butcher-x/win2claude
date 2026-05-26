@@ -13,7 +13,7 @@ export function renderAccounts(state) {
 
   const tbody = el('accounts');
   if (!state.accounts.length) {
-    tbody.innerHTML = '<tr><td class="empty" colspan="10">暂无账号</td></tr>';
+    tbody.innerHTML = '<tr><td class="empty" colspan="11">暂无账号</td></tr>';
     return;
   }
   tbody.innerHTML = state.accounts.map(a => `
@@ -25,12 +25,14 @@ export function renderAccounts(state) {
       <td>${escapeHtml(a.tier || 'unknown')}</td>
       <td>${renderCredits(a.credits)}</td>
       <td class="model-cell">${renderAccountModels(a)}</td>
+      <td>${renderRuntime(a)}</td>
       <td class="mono">${escapeHtml(a.apiKey_masked || a.keyPrefix || '-')}</td>
       <td>${escapeHtml(fmtTime(a.addedAt))}</td>
       <td>
         <div class="cell-actions">
           <button class="btn sm" type="button" data-action="probe" data-id="${escapeHtml(a.id || '')}">探测</button>
-          <button class="btn sm" type="button" data-action="credits" data-id="${escapeHtml(a.id || '')}">余额</button>
+          <button class="btn sm" type="button" data-action="credits" data-id="${escapeHtml(a.id || '')}">刷新额度</button>
+          <button class="btn sm" type="button" data-action="reset-errors" data-id="${escapeHtml(a.id || '')}">重置</button>
           <button class="btn icon danger" type="button" title="删除" data-action="delete" data-id="${escapeHtml(a.id || '')}">X</button>
         </div>
       </td>
@@ -53,7 +55,17 @@ function renderAccountModels(account) {
     ...(Array.isArray(caps.models) ? caps.models : []),
   ]);
   if (!models.length) return '<span class="pill">未探测</span>';
-  return `<span class="pill">${models.length}</span> <span class="mono">${escapeHtml(models.slice(0, 2).join(', '))}</span>`;
+  const blocked = Array.isArray(account.blockedModels) ? account.blockedModels.length : 0;
+  const cooldowns = account.modelCooldowns ? Object.keys(account.modelCooldowns).length : 0;
+  return `<span class="pill">${models.length}</span> <span class="mono">${escapeHtml(models.slice(0, 2).join(', '))}</span>${blocked ? ` <span class="pill warn">${blocked} blocked</span>` : ''}${cooldowns ? ` <span class="pill warn">${cooldowns} cooldown</span>` : ''}`;
+}
+
+function renderRuntime(account) {
+  const runtime = account.runtime || {};
+  const inflight = Number.isInteger(runtime.inflight) ? runtime.inflight : 0;
+  const rpmUsed = Number.isInteger(runtime.rpmUsed) ? runtime.rpmUsed : 0;
+  const rpmLimit = Number.isInteger(runtime.rpmLimit) ? runtime.rpmLimit : null;
+  return `<span class="pill">in ${inflight}</span> <span class="pill">rpm ${rpmUsed}${rpmLimit == null ? '' : `/${rpmLimit}`}</span>`;
 }
 
 function renderCredits(credits) {

@@ -11,6 +11,7 @@ export function createWindsurfConnectTransport(options = {}) {
 export class WindsurfConnectTransport {
   constructor(options = {}) {
     this.fetchImpl = options.fetchImpl || globalThis.fetch?.bind(globalThis);
+    this.fetchForProxy = typeof options.fetchForProxy === 'function' ? options.fetchForProxy : null;
     this.upstreamBaseUrl = String(
       options.upstreamBaseUrl ||
       process.env.WIN2CLAUDE_UPSTREAM_BASE_URL ||
@@ -19,9 +20,6 @@ export class WindsurfConnectTransport {
   }
 
   async postChatMessage(payload, options = {}) {
-    if (typeof this.fetchImpl !== 'function') {
-      throw new Error('fetch is not available for Windsurf Connect upstream');
-    }
     const compressed = await gzipPayload(payload);
     const url = `${this.upstreamBaseUrl}${GET_CHAT_MESSAGE_PATH}`;
     const headers = {
@@ -39,11 +37,44 @@ export class WindsurfConnectTransport {
       payload,
       compressedPayload: compressed,
       body,
+      proxy: publicProxy(options.proxy),
+      accountId: options.accountId || null,
     });
-    return this.fetchImpl(url, {
+    const fetchImpl = this.fetchForOptions(options);
+    return fetchImpl(url, {
       method: 'POST',
       headers,
       body,
     });
   }
+
+  fetchForOptions(options = {}) {
+    if (options.proxy) {
+      if (!this.fetchForProxy) throw proxyTransportUnavailableError();
+      const fetchImpl = this.fetchForProxy(options.proxy, options);
+      if (typeof fetchImpl !== 'function') throw proxyTransportUnavailableError();
+      return fetchImpl;
+    }
+    if (typeof this.fetchImpl !== 'function') {
+      throw new Error('fetch is not available for Windsurf Connect upstream');
+    }
+    return this.fetchImpl;
+  }
+}
+
+function proxyTransportUnavailableError() {
+  const error = new Error('Per-account proxy is configured, but no Windsurf proxy transport is available');
+  error.code = 'proxy_transport_unavailable';
+  error.type = 'transport_error';
+  return error;
+}
+
+function publicProxy(proxy = null) {
+  if (!proxy || typeof proxy !== 'object') return null;
+  return {
+    type: proxy.type || null,
+    host: proxy.host || null,
+    port: proxy.port || null,
+    username: proxy.username ? '***' : null,
+  };
 }

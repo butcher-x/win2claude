@@ -232,6 +232,20 @@ WIN2CLAUDE_TRACE_DIR=.tmp/trace
 # Local request/body and account cooldown knobs.
 WIN2CLAUDE_MAX_BODY_BYTES=20971520
 WIN2CLAUDE_ACCOUNT_COOLDOWN_MS=60000
+
+# Account scheduler knobs.
+WIN2CLAUDE_RPM_WINDOW_MS=60000
+WIN2CLAUDE_RPM_FREE=10
+WIN2CLAUDE_RPM_PRO=60
+WIN2CLAUDE_RPM_UNKNOWN=20
+WIN2CLAUDE_STALE_INFLIGHT_MS=120000
+WIN2CLAUDE_PREFLIGHT_RATE_LIMIT=0
+WIN2CLAUDE_STICKY_SESSION=0
+WIN2CLAUDE_STICKY_SESSION_TTL_MS=1800000
+WIN2CLAUDE_STICKY_SESSION_MAX=10000
+WIN2CLAUDE_DROUGHT_RESTRICT_PREMIUM=0
+WIN2CLAUDE_DROUGHT_THRESHOLD=5
+WIN2CLAUDE_ACCOUNT_MAINTENANCE=0
 ```
 
 ## Account Store
@@ -268,6 +282,8 @@ Backend/store level also supports token material for controlled local testing or
         "jwt": "<windsurf jwt>"
       },
       "tier": "unknown",
+      "blockedModels": [],
+      "modelCooldowns": {},
       "addedAt": "2026-05-20T00:00:00.000Z"
     }
   ]
@@ -293,6 +309,7 @@ POST   /dashboard/api/accounts/probe-all
 POST   /dashboard/api/accounts/:id/probe
 POST   /dashboard/api/accounts/refresh-credits
 POST   /dashboard/api/accounts/:id/refresh-credits
+PATCH  /dashboard/api/accounts/:id  {"status":"active","blockedModels":[],"resetErrors":true,"clearCooldowns":true}
 DELETE /dashboard/api/accounts/:id
 ```
 
@@ -305,7 +322,13 @@ POST   /auth/login
 DELETE /auth/accounts/:id
 ```
 
-The account pool persists accounts, schedules active accounts, applies cooldown after upstream `429`, records auth failures after `401/403`, and supports dashboard probe/credit refresh through mocked or real Connect RPCs.
+The account pool persists accounts, leases an account per attempt, reserves local RPM before the upstream call, balances by inflight count, applies model-level cooldown after model `429`, records auth failures after `401/403`, and supports dashboard probe/credit refresh through mocked or real Connect RPCs.
+
+Runtime-only fields such as `_rpmHistory`, `_inflight`, `_inflightAt`, sticky hits, and reservation sequence counters are not written to `accounts.json`. Persistent scheduling fields include `blockedModels`, `modelCooldowns`, `tierManual`, `errorCount`, `lastRateLimitAt`, `lastAuthErrorAt`, and `lastTransientErrorAt`.
+
+When `WIN2CLAUDE_STICKY_SESSION=1`, successful calls bind `(caller metadata, model uid)` to the winning account for the TTL. The binding is in memory only and is cleared when the account becomes unavailable. `body.metadata.conversation_id`, `session_id`, then `user_id` are used as the caller key source; the metadata is still not forwarded to Windsurf.
+
+When `WIN2CLAUDE_PREFLIGHT_RATE_LIMIT=1`, the backend calls `CheckUserMessageRateLimit` before `GetChatMessage`. A denied preflight refunds the local RPM reservation, writes a model cooldown, and tries another eligible account without burning a chat RPC. Preflight errors fail open.
 
 ## Kept Behavior
 
@@ -375,3 +398,29 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:3046 \
 ANTHROPIC_AUTH_TOKEN=test \
 claude
 ```
+
+## Account Pool Runbook
+
+Full-pool model rate limit:
+
+- Check `/dashboard/api/accounts` for `modelCooldowns` and last error messages.
+- Check `/dashboard/api/models` to confirm the model UID is available on at least one probed account.
+- High effort Opus 4.7 rate limits return a `fallback_model` hint such as `claude-opus-4-7-high` -> `claude-opus-4-7-medium`; the proxy does not silently downgrade the request.
+
+Account `auth_error`:
+
+- Probe the account from the dashboard. If the probe succeeds, the account returns to `active`.
+- If the probe fails, remove and re-import the account so the session token/JWT can be refreshed.
+- Dashboard `PATCH /dashboard/api/accounts/:id` with `{"resetErrors":true}` clears local error counters, but it does not repair invalid upstream credentials.
+
+Sticky session issues:
+
+- Sticky bindings are process-local. Restarting the proxy clears them.
+- Disable with `WIN2CLAUDE_STICKY_SESSION=0` if a caller is pinned to a low-quota account.
+- A sticky account that enters cooldown/auth_error is automatically cleared and normal scheduling resumes.
+
+Drought mode:
+
+- Drought mode only triggers when enabled and all eligible accounts with known quota are below `WIN2CLAUDE_DROUGHT_THRESHOLD`.
+- Disable with `WIN2CLAUDE_DROUGHT_RESTRICT_PREMIUM=0`.
+- Accounts without quota data do not force drought; run credit refresh/probe first if dashboard quota looks stale.

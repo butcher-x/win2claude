@@ -202,4 +202,33 @@ describe('model backend architecture', () => {
     assert.equal(backend.name, 'windsurf-connect-pool');
     assert.equal(backend.health().mode, 'connect-pool');
   });
+
+  it('exposes observability and capability surface for the dashboard', async () => {
+    const backend = createModelBackend();
+    assert.equal(typeof backend.getOverview, 'function');
+    assert.equal(typeof backend.getStatsSnapshot, 'function');
+    assert.equal(typeof backend.resetStats, 'function');
+    assert.equal(typeof backend.listLogs, 'function');
+    assert.equal(typeof backend.streamLogs, 'function');
+    assert.equal(typeof backend.exportLogs, 'function');
+    assert.equal(typeof backend.subscribeLogs, 'function');
+    assert.equal(typeof backend.capabilities, 'function');
+
+    const overview = await backend.getOverview();
+    assert.equal(overview.kind, 'json');
+    assert.equal(overview.body.backend, 'windsurf-connect-pool');
+    assert.equal(overview.body.lsStatus, 'n/a');
+    assert.equal(overview.body.anomalyCount, 0);
+    assert.equal(overview.body.droughtMode, false);
+    assert.equal(overview.body.capabilities.languageServer, false);
+    assert.equal(overview.body.capabilities.cascadeReuse, false);
+
+    const stats = await backend.getStatsSnapshot();
+    assert.equal(stats.kind, 'json');
+    assert.equal(stats.body.totalRequests, 0);
+
+    const logs = await backend.listLogs({ limit: 10 });
+    assert.equal(logs.kind, 'json');
+    assert.equal(Array.isArray(logs.body.logs), true);
+  });
 });

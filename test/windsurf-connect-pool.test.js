@@ -361,6 +361,79 @@ describe('Windsurf Connect pool backend', () => {
     assert.equal(canceled, true);
   });
 
+  it('retries a true stream on another account before any SSE output is written', async () => {
+    const first = activeAccount({ id: 'acc_stream_bad' });
+    const second = activeAccount({ id: 'acc_stream_good', jwt: 'jwt.good' });
+    let calls = 0;
+    const backend = createWindsurfConnectPoolBackend({
+      accounts: [first, second],
+      async fetchImpl() {
+        calls += 1;
+        if (calls === 1) {
+          return new Response(new ReadableStream({
+            start(controller) {
+              controller.error(new Error('stream opened then failed'));
+            },
+          }), {
+            status: 200,
+            headers: { 'content-type': 'application/connect+proto' },
+          });
+        }
+        return connectResponse([
+          chatPayload([writeStringField(1, 'bot_retry_stream'), writeStringField(3, 'retry ok'), writeMessageField(7, usagePayload()), writeVarintField(5, 2)]),
+        ]);
+      },
+    });
+
+    const request = baseBody({ stream: true });
+    const result = await backend.messages({ body: request, ir: irLike(request), requestId: 'req_stream_retry' });
+    const writable = writableCollector();
+    await result.handler(writable);
+    const message = reconstructAnthropicStream(parseAnthropicSse(writable.text()));
+
+    assert.equal(calls, 2);
+    assert.equal(message.content[0].text, 'retry ok');
+    assert.equal(first.lastError.type, 'transient');
+    assert.equal(second.lastError, null);
+  });
+
+  it('does not retry a true stream after text has been written', async () => {
+    const firstFrame = encodeConnectFrame(await gzipPayload(chatPayload([
+      writeStringField(1, 'bot_partial'),
+      writeStringField(3, 'partial'),
+    ])), { compressed: true });
+    let calls = 0;
+    const backend = createWindsurfConnectPoolBackend({
+      accounts: [activeAccount({ id: 'acc_partial' }), activeAccount({ id: 'acc_unused', jwt: 'jwt.unused' })],
+      async fetchImpl() {
+        calls += 1;
+        let sent = false;
+        return new Response(new ReadableStream({
+          pull(controller) {
+            if (!sent) {
+              sent = true;
+              controller.enqueue(firstFrame);
+              return;
+            }
+            controller.error(new Error('after output'));
+          },
+        }), {
+          status: 200,
+          headers: { 'content-type': 'application/connect+proto' },
+        });
+      },
+    });
+
+    const request = baseBody({ stream: true });
+    const result = await backend.messages({ body: request, ir: irLike(request), requestId: 'req_stream_no_retry' });
+    const writable = writableCollector();
+    await result.handler(writable);
+
+    assert.equal(calls, 1);
+    assert.match(writable.text(), /partial/);
+    assert.match(writable.text(), /event: error/);
+  });
+
   it('keeps stream=true requests buffered when local response semantics need the full message', async () => {
     const backend = createWindsurfConnectPoolBackend({
       accounts: [activeAccount()],
@@ -447,7 +520,7 @@ describe('Windsurf Connect pool backend', () => {
     assert.equal(result.body.content[0].text, 'retried ok');
     assert.deepEqual(seenAccounts, ['jwt.test', 'jwt.good']);
     assert.equal(result.meta.account, 'acc_good');
-    assert.equal(first.lastError.type, 'transient');
+    assert.equal(first.lastError.type, 'internal_error');
     assert.equal(second.lastError, null);
   });
 
@@ -520,11 +593,58 @@ describe('Windsurf Connect pool backend', () => {
     assert.match(result.body.error.message, /internal error/);
   });
 
+  it('records ban-shaped trailer errors as a terminal banned account state', async () => {
+    let now = new Date('2026-05-25T00:00:00Z');
+    const account = activeAccount();
+    const backend = createWindsurfConnectPoolBackend({
+      accounts: [account],
+      clock: () => now,
+      async fetchImpl() {
+        return connectTrailerErrorResponse('permission_denied', 'account banned by upstream');
+      },
+    });
+
+    await backend.messages({ body: baseBody(), ir: irLike(baseBody()), requestId: 'req_ban_1' });
+    assert.equal(account.status, 'active');
+    assert.equal(account.lastError.type, 'ban_signal');
+
+    now = new Date(now.getTime() + 1000);
+    await backend.messages({ body: baseBody(), ir: irLike(baseBody()), requestId: 'req_ban_2' });
+    assert.equal(account.status, 'banned');
+  });
+
+  it('quarantines repeated internal trailer errors without marking auth_error', async () => {
+    let now = new Date('2026-05-25T00:00:00Z');
+    const account = activeAccount();
+    const backend = createWindsurfConnectPoolBackend({
+      accounts: [account],
+      clock: () => now,
+      async fetchImpl() {
+        return connectTrailerErrorResponse(
+          'permission_denied',
+          'an internal error occurred (trace ID: trace_quarantine)',
+        );
+      },
+    });
+
+    await backend.messages({ body: baseBody(), ir: irLike(baseBody()), requestId: 'req_internal_1' });
+    assert.equal(account.status, 'active');
+    assert.equal(account.lastError.type, 'internal_error');
+
+    now = new Date(now.getTime() + 1000);
+    await backend.messages({ body: baseBody(), ir: irLike(baseBody()), requestId: 'req_internal_2' });
+    assert.equal(account.status, 'cooldown');
+    assert.equal(account.lastError.type, 'internal_error');
+    assert.equal(account.lastAuthErrorAt || null, null);
+    assert.ok(Date.parse(account.modelCooldowns.__all__) > now.getTime());
+  });
+
   it('does not change model uid when thinking is rate limited', async () => {
     const account = activeAccount();
     const modelUids = [];
     const backend = createWindsurfConnectPoolBackend({
       accounts: [account],
+      clock: () => new Date('2026-05-20T00:00:00Z'),
       async fetchImpl(url, init) {
         const payload = await extractRequestPayload(init.body);
         modelUids.push(readStringField(parseFields(payload), 21));
@@ -544,7 +664,8 @@ describe('Windsurf Connect pool backend', () => {
     assert.equal(result.status, 429);
     assert.equal(result.body.error.type, 'rate_limit_error');
     assert.deepEqual(modelUids, ['claude-opus-4-6-thinking']);
-    assert.equal(account.status, 'cooldown');
+    assert.equal(account.status, 'active');
+    assert.equal(account.modelCooldowns['claude-opus-4-6-thinking'], '2026-05-20T00:01:00.000Z');
   });
 
   it('passes plausible Windsurf model UIDs directly to GetChatMessage field 21', async () => {
@@ -643,6 +764,186 @@ describe('Windsurf Connect pool backend', () => {
     const result = await backend.messages({ body: baseBody({ model: 'unknown-model' }), ir: irLike(baseBody({ model: 'unknown-model' })) });
     assert.equal(result.status, 404);
     assert.equal(hit, false);
+  });
+
+  it('skips chat upstream when preflight rate limit denies an account', async () => {
+    const account = activeAccount();
+    let hit = false;
+    const backend = createWindsurfConnectPoolBackend({
+      accounts: [account],
+      preflightRateLimit: true,
+      clock: () => new Date('2026-05-20T00:00:00Z'),
+      authClient: {
+        async checkUserMessageRateLimit() {
+          return { allowed: false };
+        },
+      },
+      async fetchImpl() {
+        hit = true;
+        return textResponse();
+      },
+    });
+
+    const result = await backend.messages({ body: baseBody(), ir: irLike(baseBody()), requestId: 'req_preflight' });
+
+    assert.equal(hit, false);
+    assert.equal(result.status, 429);
+    assert.equal(account._rpmHistory.length, 0);
+    assert.equal(account._inflight, 0);
+    assert.equal(account.modelCooldowns['claude-opus-4-6'], '2026-05-20T00:01:00.000Z');
+  });
+
+  it('fail-opens when preflight rate limit checks throw', async () => {
+    let hit = false;
+    const backend = createWindsurfConnectPoolBackend({
+      accounts: [activeAccount()],
+      preflightRateLimit: true,
+      authClient: {
+        async checkUserMessageRateLimit() {
+          throw new Error('preflight unavailable');
+        },
+      },
+      async fetchImpl() {
+        hit = true;
+        return textResponse('preflight open');
+      },
+    });
+
+    const result = await backend.messages({ body: baseBody(), ir: irLike(baseBody()), requestId: 'req_preflight_open' });
+
+    assert.equal(hit, true);
+    assert.equal(result.status, 200);
+    assert.equal(result.body.content[0].text, 'preflight open');
+  });
+
+  it('uses sticky caller metadata to keep the same account for the same model', async () => {
+    const accounts = [
+      activeAccount({ id: 'acc_sticky_one', jwt: 'jwt.one', lastUsedAt: '2026-05-19T00:00:00Z' }),
+      activeAccount({ id: 'acc_sticky_two', jwt: 'jwt.two', lastUsedAt: null }),
+    ];
+    const seen = [];
+    const backend = createWindsurfConnectPoolBackend({
+      accounts,
+      accountPool: undefined,
+      async fetchImpl(url, init) {
+        const payload = await extractRequestPayload(init.body);
+        const metadata = parseFields(getField(parseFields(payload), 1, WIRE_TYPE_LENGTH_DELIMITED).value);
+        seen.push(readStringField(metadata, 21));
+        return textResponse('sticky ok');
+      },
+    });
+    backend.accountPool.stickySessions.enabled = true;
+    const request = baseBody({ metadata: { conversation_id: 'conv-1' } });
+    const ir = irLike(request);
+    ir.metadata = request.metadata;
+
+    await backend.messages({ body: request, ir, requestId: 'req_sticky_1' });
+    await backend.messages({ body: request, ir, requestId: 'req_sticky_2' });
+
+    assert.equal(seen.length, 2);
+    assert.equal(seen[1], seen[0]);
+  });
+
+  it('passes per-account proxy metadata to custom transports without exposing proxy passwords', async () => {
+    const account = activeAccount({
+      metadata: {
+        proxy: { type: 'http', host: 'proxy.local', port: 8080, username: 'u', password: 'p' },
+      },
+    });
+    let seenProxy = null;
+    const backend = createWindsurfConnectPoolBackend({
+      accounts: [account],
+      transport: {
+        async postChatMessage(payload, options) {
+          seenProxy = options.proxy;
+          return textResponse('proxy ok');
+        },
+      },
+    });
+
+    const result = await backend.messages({ body: baseBody(), ir: irLike(baseBody()), requestId: 'req_proxy' });
+
+    assert.equal(result.status, 200);
+    assert.equal(seenProxy.host, 'proxy.local');
+    assert.equal(seenProxy.password, 'p');
+  });
+
+  it('fails closed when a proxied account has no proxy transport', async () => {
+    const account = activeAccount({
+      metadata: {
+        proxy: { type: 'http', host: 'proxy.local', port: 8080 },
+      },
+    });
+    let directFetchHit = false;
+    const backend = createWindsurfConnectPoolBackend({
+      accounts: [account],
+      async fetchImpl() {
+        directFetchHit = true;
+        return textResponse('should not bypass proxy');
+      },
+    });
+
+    const result = await backend.messages({ body: baseBody(), ir: irLike(baseBody()), requestId: 'req_proxy_fail_closed' });
+
+    assert.equal(directFetchHit, false);
+    assert.equal(result.status, 503);
+    assert.equal(account.status, 'active');
+    assert.equal(account.lastError.type, 'transient');
+    assert.match(account.lastError.message, /proxy transport/i);
+  });
+
+  it('maps HTTP 403 policy blocks without marking the account auth_error or switching accounts', async () => {
+    const first = activeAccount({ id: 'acc_policy' });
+    const second = activeAccount({ id: 'acc_unused', jwt: 'jwt.unused' });
+    let calls = 0;
+    const backend = createWindsurfConnectPoolBackend({
+      accounts: [first, second],
+      async fetchImpl() {
+        calls += 1;
+        return new Response('blocked by policy', {
+          status: 403,
+          statusText: 'Forbidden',
+          headers: { 'content-type': 'text/plain' },
+        });
+      },
+    });
+
+    const result = await backend.messages({ body: baseBody(), ir: irLike(baseBody()), requestId: 'req_policy_403' });
+
+    assert.equal(calls, 1);
+    assert.equal(result.status, 403);
+    assert.equal(result.body.error.code, 'policy_blocked');
+    assert.equal(first.status, 'active');
+    assert.equal(first.lastError.type, 'policy_blocked');
+    assert.equal(second.lastError || null, null);
+  });
+
+  it('starts closeable account maintenance timers when enabled', () => {
+    const backend = createWindsurfConnectPoolBackend({
+      accounts: [activeAccount()],
+      maintenanceEnabled: true,
+      async fetchImpl() {
+        throw new Error('not used');
+      },
+    });
+
+    assert.equal(backend.maintenance._timers.length > 0, true);
+    backend.close();
+    assert.equal(backend.maintenance._timers.length, 0);
+  });
+
+  it('accepts dashboard maintenance task aliases', async () => {
+    const backend = createWindsurfConnectPoolBackend({
+      accounts: [],
+      accountStore: false,
+      useDefaultStore: false,
+    });
+
+    const result = await backend.runMaintenance('probeAll');
+
+    assert.equal(result.status, 200);
+    assert.equal(result.body.task, 'probe');
+    assert.deepEqual(result.body.result, { ok: 0, failed: 0, total: 0 });
   });
 
   it('returns a local account-unavailable error when no active account exists', async () => {
@@ -745,7 +1046,7 @@ describe('Windsurf Connect pool backend', () => {
     assert.equal(account.status, 'auth_error');
   });
 
-  it('maps upstream 429 to rate limit and cools down the account', async () => {
+  it('maps upstream 429 to model cooldown without cooling down the whole account', async () => {
     const account = activeAccount();
     const backend = createWindsurfConnectPoolBackend({
       accounts: [account],
@@ -762,8 +1063,9 @@ describe('Windsurf Connect pool backend', () => {
     const result = await backend.messages({ body: baseBody(), ir: irLike(baseBody()) });
     assert.equal(result.status, 429);
     assert.equal(result.body.error.type, 'rate_limit_error');
-    assert.equal(account.status, 'cooldown');
-    assert.equal(account.cooldownUntil, '2026-05-20T00:00:05.000Z');
+    assert.equal(account.status, 'active');
+    assert.equal(account.cooldownUntil || null, null);
+    assert.equal(account.modelCooldowns['claude-opus-4-6'], '2026-05-20T00:00:05.000Z');
   });
 
   it('returns 502 api_error for malformed Connect response frames', async () => {

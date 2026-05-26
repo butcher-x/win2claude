@@ -1,8 +1,11 @@
 import {
   createWindsurfAccountScheduler,
+  isSelectableAccount,
 } from './windsurf-account-scheduler.js';
 import { createWindsurfAccountStore } from './windsurf-account-store.js';
+import { createWindsurfStickySession } from './windsurf-sticky-session.js';
 import { AnthropicRequestError } from '../protocol/anthropic/errors.js';
+import { classifyWindsurfHttpResponse } from './windsurf-error-mapper.js';
 
 export function createWindsurfAccountPool(options = {}) {
   return new WindsurfAccountPool(options);
@@ -21,12 +24,20 @@ export class WindsurfAccountPool {
       clock: this.clock,
       defaultCooldownMs: Number(process.env.WIN2CLAUDE_ACCOUNT_COOLDOWN_MS || 60_000),
     });
+    this.stickySessions = options.stickySessions || createWindsurfStickySession({
+      enabled: options.stickySession,
+      ttlMs: options.stickySessionTtlMs,
+      max: options.stickySessionMax,
+      clock: this.clock,
+    });
     this.authClient = options.authClient || null;
   }
 
   async loadAccounts() {
     if (!this.accountStore) return this.accounts;
-    this.accounts = await this.accountStore.list();
+    const currentById = new Map(this.accounts.map(account => [account?.id, account]).filter(([id]) => id));
+    const loaded = await this.accountStore.list();
+    this.accounts = loaded.map(account => preserveRuntimeState(currentById.get(account?.id), account));
     return this.accounts;
   }
 
@@ -34,14 +45,68 @@ export class WindsurfAccountPool {
     return this.scheduler.selectAccount(this.accounts, this.clock());
   }
 
-  selectUnattemptedAccount(attempted = new Set()) {
-    for (let index = 0; index < Math.max(1, this.accounts.length); index += 1) {
-      const account = this.selectAccount();
-      if (!account) return null;
-      const key = account.id || String(index);
-      if (!attempted.has(key)) return account;
+  selectUnattemptedAccount(attempted = new Set(), options = {}) {
+    return this.scheduler.selectAccount(this.accounts, this.clock(), { ...options, attempted });
+  }
+
+  acquireAccount(options = {}) {
+    this.scheduler.cleanupStaleInflight?.(this.accounts, this.clock());
+    const now = this.clock();
+    const attempted = options.attempted || new Set();
+    const stickyAccount = this.stickyAccount(options.callerKey, options.modelUid, attempted, now);
+    const account = stickyAccount || this.selectUnattemptedAccount(attempted, {
+      modelUid: options.modelUid || null,
+    });
+    if (!account) return null;
+    const stickyHit = Boolean(stickyAccount);
+    const reservationId = this.scheduler.reserveAccount(account, now, { ...options, stickyHit });
+    return {
+      account,
+      accountId: account.id || null,
+      modelUid: options.modelUid || null,
+      reservationId,
+      acquiredAt: now.toISOString(),
+      proxy: account.proxy || account.metadata?.proxy || null,
+      callerKey: options.callerKey || null,
+      sticky: stickyHit,
+      stickyHit,
+    };
+  }
+
+  stickyAccount(callerKey, modelUid, attempted, now) {
+    const binding = this.stickySessions.get(callerKey, modelUid);
+    if (!binding?.accountId) return null;
+    const account = this.accounts.find(item => item?.id === binding.accountId) || null;
+    if (!account) {
+      this.stickySessions.clear(callerKey, modelUid);
+      return null;
     }
-    return null;
+    const attemptedSet = attempted instanceof Set ? attempted : new Set();
+    if (!isSelectableAccount(account, now, {
+      attempted: attemptedSet,
+      modelUid,
+      rpmWindowMs: this.scheduler.rpmWindowMs,
+      tierRpm: this.scheduler.tierRpm,
+    })) {
+      this.stickySessions.clear(callerKey, modelUid);
+      return null;
+    }
+    return account;
+  }
+
+  releaseLease(lease) {
+    const account = this.accountForLease(lease);
+    this.scheduler.releaseAccount?.(account);
+  }
+
+  refundLeaseReservation(lease) {
+    const account = this.accountForLease(lease);
+    return this.scheduler.refundReservation?.(account, lease?.reservationId, this.clock()) || false;
+  }
+
+  accountForLease(lease) {
+    if (!lease?.accountId) return leaseAccount(lease);
+    return this.accounts.find(account => account?.id === lease.accountId) || leaseAccount(lease);
   }
 
   async accountWithFreshJwt(account) {
@@ -57,28 +122,66 @@ export class WindsurfAccountPool {
     return { ...account, credentials };
   }
 
-  async recordSuccess(account) {
+  async recordSuccess(accountOrLease) {
+    const account = leaseAccount(accountOrLease);
     await this.patchAccount(account, current => this.scheduler.recordSuccess(current, this.clock()));
+    if (accountOrLease?.callerKey && accountOrLease?.modelUid && account?.id) {
+      this.stickySessions.set(accountOrLease.callerKey, accountOrLease.modelUid, account.id);
+    }
   }
 
-  async recordTransientFailure(account, error) {
+  async recordTransientFailure(accountOrLease, error) {
+    const account = leaseAccount(accountOrLease);
     await this.patchAccount(account, current => this.scheduler.recordTransientFailure(current, error, this.clock()));
   }
 
-  async recordRateLimitFailure(account, retryAfter = null, error = null) {
-    await this.patchAccount(account, current => this.scheduler.recordRateLimit(current, retryAfter, this.clock(), error));
+  async recordBanSignal(accountOrLease, error) {
+    const account = leaseAccount(accountOrLease);
+    await this.patchAccount(account, current => this.scheduler.recordBanSignal(current, error, this.clock()));
+    this.stickySessions.clearAccount(account?.id);
   }
 
-  async recordHttpFailure(account, response) {
-    if (response.status === 401 || response.status === 403) {
+  async recordInternalError(accountOrLease, error) {
+    const account = leaseAccount(accountOrLease);
+    await this.patchAccount(account, current => this.scheduler.recordInternalError(current, error, this.clock()));
+  }
+
+  async recordRateLimitFailure(accountOrLease, retryAfter = null, error = null, options = {}) {
+    const account = leaseAccount(accountOrLease);
+    const modelUid = options.modelUid || accountOrLease?.modelUid || null;
+    await this.patchAccount(account, current => this.scheduler.recordRateLimit(current, retryAfter, this.clock(), error, { modelUid }));
+    if (accountOrLease?.callerKey && modelUid) this.stickySessions.clear(accountOrLease.callerKey, modelUid);
+  }
+
+  async recordHttpFailure(accountOrLease, response, options = {}) {
+    const account = leaseAccount(accountOrLease);
+    const failureClass = options.failureClass || await classifyWindsurfHttpResponse(response);
+    if (failureClass.class === 'policy_blocked') {
+      await this.patchAccount(account, {
+        lastError: {
+          type: 'policy_blocked',
+          status: response.status,
+          code: 'policy_blocked',
+          message: response.statusText || 'Windsurf request blocked by policy',
+          at: this.clock().toISOString(),
+        },
+      });
+      return;
+    }
+    if (failureClass.class === 'auth_error') {
       await this.patchAccount(account, current => this.scheduler.recordAuthFailure(
         current,
         new Error(response.statusText || 'Authentication failed'),
         this.clock(),
       ));
+      this.stickySessions.clearAccount(account?.id);
       return;
     }
-    if (response.status === 429) {
+    if (failureClass.class === 'ban_signal') {
+      await this.recordBanSignal(account, new Error(response.statusText || 'Windsurf upstream returned a ban-shaped error'));
+      return;
+    }
+    if (failureClass.class === 'rate_limit') {
       await this.patchAccount(account, current => this.scheduler.recordRateLimit(
         current,
         response.headers.get('retry-after'),
@@ -88,7 +191,13 @@ export class WindsurfAccountPool {
           type: 'rate_limit_error',
           code: 'rate_limit_exceeded',
         }),
+        { modelUid: options.modelUid || accountOrLease?.modelUid || null },
       ));
+      if (accountOrLease?.callerKey) this.stickySessions.clear(accountOrLease.callerKey, options.modelUid || accountOrLease?.modelUid || null);
+      return;
+    }
+    if (failureClass.class === 'upstream_transient' && response.status >= 500) {
+      await this.recordInternalError(account, new Error(response.statusText || 'Windsurf upstream internal error'));
       return;
     }
     await this.patchAccount(account, {
@@ -143,14 +252,14 @@ export function accountToMetadata(account = {}) {
 function mutateAccount(accounts, selected, patch) {
   const index = accounts.findIndex(account => account === selected || (selected?.id && account?.id === selected.id));
   if (index === -1) return;
-  accounts[index] = mergeAccountPatch(accounts[index], patch);
+  Object.assign(accounts[index], mergeAccountPatch(accounts[index], patch));
   Object.assign(selected, accounts[index]);
 }
 
 function replaceAccountInMemory(accounts, selected, updated) {
   const index = accounts.findIndex(account => account === selected || (selected?.id && account?.id === selected.id));
   if (index === -1) return;
-  accounts[index] = { ...updated };
+  Object.assign(accounts[index], preserveRuntimeState(accounts[index], updated));
   Object.assign(selected, accounts[index]);
 }
 
@@ -164,9 +273,29 @@ function mergeAccountPatch(account = {}, patch = {}) {
     metadata: patch?.metadata
       ? { ...(account.metadata || {}), ...patch.metadata }
       : account.metadata,
+    modelCooldowns: patch?.replaceModelCooldowns
+      ? { ...(patch.modelCooldowns || {}) }
+      : (patch?.modelCooldowns
+      ? { ...(account.modelCooldowns || {}), ...patch.modelCooldowns }
+      : account.modelCooldowns),
   };
 }
 
 function cloneAccount(account = {}) {
   return JSON.parse(JSON.stringify(account || {}));
+}
+
+function leaseAccount(value = {}) {
+  return value?.account || value;
+}
+
+function preserveRuntimeState(current = {}, updated = {}) {
+  return {
+    ...updated,
+    ...(Array.isArray(current._rpmHistory) ? { _rpmHistory: current._rpmHistory } : {}),
+    ...(Number.isInteger(current._inflight) ? { _inflight: current._inflight } : {}),
+    ...(Number.isFinite(current._inflightAt) ? { _inflightAt: current._inflightAt } : {}),
+    ...(Number.isInteger(current._reservationSeq) ? { _reservationSeq: current._reservationSeq } : {}),
+    ...(typeof current._stickyHit === 'boolean' ? { _stickyHit: current._stickyHit } : {}),
+  };
 }

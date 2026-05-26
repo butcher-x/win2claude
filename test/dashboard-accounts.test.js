@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createProxyServer } from '../src/server.js';
+import { createWindsurfConnectPoolBackend } from '../src/backends/windsurf-connect-pool.js';
 
 async function withServer(backend, fn) {
   const server = createProxyServer({ backend });
@@ -83,6 +84,21 @@ function makeBackend() {
       accounts.splice(idx, 1);
       return { kind: 'json', status: 200, body: { success: true } };
     },
+    async updateAccount(id, patch) {
+      const account = accounts.find(a => a.id === id);
+      if (!account) return { kind: 'json', status: 404, body: { error: 'Account not found' } };
+      if (patch.status) account.status = patch.status;
+      if (patch.blockedModels) account.blockedModels = patch.blockedModels;
+      if (patch.resetErrors) {
+        account.status = 'active';
+        account.lastError = null;
+      }
+      if (patch.clearCooldowns) {
+        account.cooldownUntil = null;
+        account.modelCooldowns = {};
+      }
+      return { kind: 'json', status: 200, body: { success: true, account } };
+    },
     async probeAccount(id) {
       const account = accounts.find(a => a.id === id);
       if (!account) return { kind: 'json', status: 404, body: { error: 'Account not found' } };
@@ -132,9 +148,7 @@ describe('dashboard account management', () => {
       assert.match(text, /win2claude Console/);
       assert.match(text, /dashboard\/styles\.css/);
       assert.match(text, /dashboard\/main\.js/);
-      assert.match(text, /探测全部/);
-      assert.match(text, /刷新余额/);
-      assert.match(text, /模型/);
+      assert.match(text, /id="app"/);
     });
   });
 
@@ -142,7 +156,8 @@ describe('dashboard account management', () => {
     await withServer(makeBackend(), async (base) => {
       const css = await fetch(`${base}/dashboard/styles.css`);
       const main = await fetch(`${base}/dashboard/main.js`);
-      const accounts = await fetch(`${base}/dashboard/accounts.js`);
+      const shell = await fetch(`${base}/dashboard/shell.js`);
+      const accounts = await fetch(`${base}/dashboard/views/accounts.js`);
 
       assert.equal(css.status, 200);
       assert.match(css.headers.get('content-type'), /text\/css/);
@@ -151,7 +166,11 @@ describe('dashboard account management', () => {
 
       assert.equal(main.status, 200);
       assert.match(main.headers.get('content-type'), /javascript/);
-      assert.match(await main.text(), /initAccountsDashboard/);
+      assert.match(await main.text(), /mountShell/);
+
+      assert.equal(shell.status, 200);
+      assert.match(shell.headers.get('content-type'), /javascript/);
+      assert.match(await shell.text(), /model-access/);
 
       assert.equal(accounts.status, 200);
       assert.match(accounts.headers.get('content-type'), /javascript/);
@@ -218,6 +237,29 @@ describe('dashboard account management', () => {
     });
   });
 
+  it('patches account scheduling controls through dashboard API', async () => {
+    await withServer(makeBackend(), async (base) => {
+      const add = await jsonFetch(`${base}/dashboard/api/accounts`, {
+        method: 'POST',
+        body: JSON.stringify({ email: 'patch@example.com', password: 'windsurf-password' }),
+      });
+      const id = add.json.account.id;
+
+      const patch = await jsonFetch(`${base}/dashboard/api/accounts/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          status: 'disabled',
+          blockedModels: ['claude-opus-4-6'],
+          clearCooldowns: true,
+        }),
+      });
+
+      assert.equal(patch.status, 200);
+      assert.equal(patch.json.account.status, 'disabled');
+      assert.deepEqual(patch.json.account.blockedModels, ['claude-opus-4-6']);
+    });
+  });
+
   it('supports bulk probe and credit refresh through dashboard API', async () => {
     await withServer(makeBackend(), async (base) => {
       await jsonFetch(`${base}/dashboard/api/accounts`, {
@@ -233,6 +275,139 @@ describe('dashboard account management', () => {
       assert.equal(credits.status, 200);
       assert.equal(credits.json.results[0].ok, true);
     });
+  });
+
+  it('exposes anomalies, cooldown clearing, error resets, and maintenance runs', async () => {
+    const now = new Date('2026-05-25T00:00:00Z');
+    const staleInflightAt = now.getTime() - 10 * 60_000;
+    const backend = createWindsurfConnectPoolBackend({
+      accountStore: false,
+      useDefaultStore: false,
+      useDefaultLogger: false,
+      clock: () => now,
+      accounts: [
+        {
+          id: 'acc_cool',
+          email: 'cool@example.com',
+          method: 'token',
+          status: 'cooldown',
+          tier: 'Pro',
+          credentials: { token: 'cool-secret-token' },
+          capabilities: { raw_model_uids: ['claude-sonnet-4-6'] },
+          blockedModels: ['claude-opus-4-6'],
+          cooldownUntil: '2026-05-25T00:05:00.000Z',
+          modelCooldowns: { 'claude-sonnet-4': '2026-05-25T00:06:00.000Z' },
+          lastError: { type: 'rate_limited', message: 'rate limited' },
+        },
+        {
+          id: 'acc_model_cool',
+          email: 'model-cool@example.com',
+          method: 'token',
+          status: 'active',
+          tier: 'Pro',
+          credentials: { token: 'model-cool-secret-token' },
+          capabilities: { raw_model_uids: ['claude-opus-4-7-max'] },
+          modelCooldowns: { 'claude-opus-4-7-max': '2026-05-25T00:07:00.000Z' },
+          lastError: { type: 'rate_limited', message: 'model limited' },
+        },
+        {
+          id: 'acc_auth',
+          email: 'auth@example.com',
+          method: 'token',
+          status: 'auth_error',
+          tier: 'Pro',
+          credentials: { token: 'auth-secret-token' },
+          errorCount: 2,
+          lastError: { type: 'auth_error', message: 'expired token' },
+        },
+        {
+          id: 'acc_disabled',
+          email: 'disabled@example.com',
+          method: 'token',
+          status: 'disabled',
+          tier: 'Pro',
+          credentials: { token: 'disabled-secret-token' },
+        },
+        {
+          id: 'acc_stale',
+          email: 'stale@example.com',
+          method: 'token',
+          status: 'active',
+          tier: 'Pro',
+          credentials: { token: 'stale-secret-token' },
+          _inflight: 1,
+          _inflightAt: staleInflightAt,
+        },
+      ],
+    });
+
+    try {
+      await withServer(backend, async (base) => {
+        const overview = await jsonFetch(`${base}/dashboard/api/overview`);
+        assert.equal(overview.status, 200);
+        assert.equal(overview.json.lsStatus, 'n/a');
+        assert.equal(overview.json.anomalyCount, 4);
+        assert.equal(overview.json.droughtMode, false);
+
+        const anomalies = await jsonFetch(`${base}/dashboard/api/anomalies`);
+        assert.equal(anomalies.status, 200);
+        assert.equal(anomalies.json.counts.total, 5);
+        assert.equal(anomalies.json.counts.anomalous, 1);
+        assert.equal(anomalies.json.counts.disabled, 1);
+        assert.equal(anomalies.json.counts.rateLimited, 2);
+        assert.equal(anomalies.json.counts.accountCooldown, 1);
+        assert.equal(anomalies.json.counts.modelCooldown, 2);
+        assert.deepEqual(anomalies.json.anomalous.map(a => a.id), ['acc_auth']);
+        assert.deepEqual(anomalies.json.rateLimited.map(a => a.id), ['acc_cool', 'acc_model_cool']);
+        assert.deepEqual(anomalies.json.accountCooldown.map(a => a.id), ['acc_cool']);
+        assert.deepEqual(anomalies.json.modelRateLimited.map(a => a.id), ['acc_cool', 'acc_model_cool']);
+        const coolHealth = anomalies.json.health.find(account => account.id === 'acc_cool');
+        assert.equal(coolHealth.accountCooldownUntil, '2026-05-25T00:05:00.000Z');
+        assert.deepEqual(coolHealth.modelCooldowns, { 'claude-sonnet-4': '2026-05-25T00:06:00.000Z' });
+        assert.equal(coolHealth.modelCooldownCount, 1);
+        const modelCoolHealth = anomalies.json.health.find(account => account.id === 'acc_model_cool');
+        assert.equal(modelCoolHealth.accountCooldownUntil, null);
+        assert.deepEqual(modelCoolHealth.modelCooldowns, { 'claude-opus-4-7-max': '2026-05-25T00:07:00.000Z' });
+        assert.equal(modelCoolHealth.modelCooldownCount, 1);
+        assert.equal(JSON.stringify(anomalies.json).includes('secret-token'), false);
+
+        const models = await jsonFetch(`${base}/dashboard/api/models`);
+        const coolModelView = models.json.accounts.find(account => account.id === 'acc_cool');
+        assert.ok(coolModelView.model_matrix.available.includes('claude-sonnet-4-6'));
+        assert.ok(coolModelView.model_matrix.blocked.includes('claude-opus-4-6'));
+        assert.ok(coolModelView.model_matrix.cooldown.includes('claude-sonnet-4'));
+
+        const clear = await jsonFetch(`${base}/dashboard/api/accounts/acc_cool/clear-cooldowns`, { method: 'POST' });
+        assert.equal(clear.status, 200);
+        assert.equal(clear.json.account.cooldownUntil, null);
+        assert.deepEqual(clear.json.account.modelCooldowns, {});
+        assert.equal(clear.json.account.lastError, null);
+
+        const reset = await jsonFetch(`${base}/dashboard/api/accounts/acc_auth/reset-errors`, { method: 'POST' });
+        assert.equal(reset.status, 200);
+        assert.equal(reset.json.account.errorCount, 0);
+        assert.equal(reset.json.account.lastError, null);
+        assert.equal(reset.json.account.lastAuthErrorAt, null);
+
+        const maintenance = await jsonFetch(`${base}/dashboard/api/maintenance/run`, {
+          method: 'POST',
+          body: JSON.stringify({ task: 'staleInflight' }),
+        });
+        assert.equal(maintenance.status, 200);
+        assert.equal(maintenance.json.task, 'staleInflight');
+        assert.equal(maintenance.json.result.cleaned, 1);
+
+        const accounts = await jsonFetch(`${base}/dashboard/api/accounts`);
+        const stale = accounts.json.accounts.find(account => account.id === 'acc_stale');
+        assert.equal(stale.runtime.inflight, 0);
+
+        const invalidMaintenance = await jsonFetch(`${base}/dashboard/api/maintenance/run?task=not-a-task`, { method: 'POST' });
+        assert.equal(invalidMaintenance.status, 400);
+        assert.equal(invalidMaintenance.json.code, 'maintenance_task_invalid');
+      });
+    } finally {
+      backend.close();
+    }
   });
 
   it('rejects API key and token imports on the dashboard endpoint', async () => {
@@ -270,6 +445,33 @@ describe('dashboard account management', () => {
       assert.equal(status.status, 200);
       assert.equal(status.json.total, 1);
       assert.equal(status.json.authenticated, true);
+    });
+  });
+
+  it('keeps auth status authenticated when an active account is temporarily RPM full', async () => {
+    const now = new Date('2026-05-20T00:00:00Z');
+    const account = {
+      id: 'acc_rpm_full',
+      status: 'active',
+      tier: 'unknown',
+      jwt: 'jwt.test',
+      _rpmHistory: Array.from({ length: 20 }, (_, index) => ({ id: String(index), at: now.getTime() })),
+    };
+    const backend = createWindsurfConnectPoolBackend({
+      accounts: [account],
+      clock: () => now,
+      async fetchImpl() {
+        throw new Error('not used');
+      },
+    });
+
+    await withServer(backend, async (base) => {
+      const status = await jsonFetch(`${base}/auth/status`);
+
+      assert.equal(status.status, 200);
+      assert.equal(status.json.authenticated, true);
+      assert.equal(status.json.active, 1);
+      assert.equal(status.json.eligible, 0);
     });
   });
 });

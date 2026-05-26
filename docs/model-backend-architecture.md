@@ -97,6 +97,7 @@ Current status:
 - `/v1/models` is served from `src/protocol/windsurf/model-catalog.js`
 - account dashboard routes are available
 - account store persistence, scheduling, cooldown, auth failure state, probe, and credit refresh are implemented
+- account scheduling uses attempt-scoped leases, RPM reservation, inflight balancing, model capability filtering, and model-level cooldowns
 - message execution posts gzipped Connect frames to upstream `GetChatMessage`
 - non-stream responses are rendered as Anthropic JSON
 - stream responses are rendered as Anthropic SSE by the backend stream-handler
@@ -108,6 +109,37 @@ The remaining real-world hardening work is concentrated behind this backend inte
 - filling capture-backed mappings for document inputs and non-base64 image sources
 - mapping additional Windsurf account entitlement details as more captures become available
 - replacing aggregate-first streaming with lower-latency delta streaming if needed
+
+### Account Scheduling
+
+Each `/v1/messages` attempt acquires a lease from `WindsurfAccountPool`:
+
+```js
+{
+  account,
+  accountId,
+  modelUid,
+  reservationId,
+  acquiredAt,
+  proxy,
+  callerKey,
+  stickyHit
+}
+```
+
+The lease is released in `finally` paths for non-stream requests and by the stream handler for true streaming requests. Selection filters out disabled/auth-error accounts, account cooldowns, model cooldowns, model blocklists, missing probed capability, attempted accounts, and local RPM-full accounts. Candidate ordering prefers lower inflight count, higher quota bucket, more RPM headroom, then older `lastUsedAt`.
+
+Upstream or preflight model rate limits write `account.modelCooldowns[modelUid]` by default. This means a rate limit on `claude-opus-4-6-thinking` does not stop the same account from serving `claude-sonnet-4-6`. Generic account-wide cooldown is reserved for failures that cannot be tied to a model.
+
+### Stream Retry Boundary
+
+True streaming can retry another account only while no Anthropic SSE output has been written. Once a role/content/thinking/tool delta has reached the client, the backend stops transparent retry and emits a structured SSE `error` event for stream failures. Client aborts release the lease and stop reading upstream.
+
+Buffered stream mode, used when local response semantics require the full message, follows the non-stream retry path because no SSE has been sent yet.
+
+### Sticky Sessions
+
+Optional sticky sessions bind `(callerKey, modelUid)` to the account that produced a successful response. `callerKey` is derived from local Anthropic metadata such as `conversation_id`, `session_id`, or `user_id`; this metadata is not forwarded to Windsurf. Sticky bindings are in-memory only, TTL-bound, and cleared when the account becomes unavailable.
 
 ## Reusable Modules
 

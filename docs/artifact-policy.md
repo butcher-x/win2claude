@@ -13,6 +13,10 @@ Use `.tmp/trace` for full-fidelity request traces. A full trace may contain raw 
 
 Use `.tmp/request-captures` for local request capture output created by `WIN2CLAUDE_REQUEST_CAPTURE_DIR`.
 
+Account stores are runtime artifacts. `.win2claude/accounts.json` and any custom `WIN2CLAUDE_ACCOUNT_STORE` path can contain session tokens, JWTs, proxy configuration, account capability snapshots, cooldowns, and quota data. Do not commit them.
+
+Proxy configuration belongs in the private account store or local environment. Public dashboard/API responses redact proxy passwords, but raw store files and full-fidelity traces may still contain proxy auth material.
+
 ## Capture Artifacts
 
 `docs/captures/` is local-only by default. It can contain two kinds of files:
@@ -43,4 +47,4 @@ The redaction check scans commit-safe capture text when such files are allowlist
 
 ## PR Rule
 
-A code PR should contain source, tests, and deliberate documentation updates. It should not contain incidental local runtime files, account stores, raw traces, raw mitm packages, or OS metadata.
+A code PR should contain source, tests, and deliberate documentation updates. It should not contain incidental local runtime files, account stores, raw traces, raw mitm packages, proxy credentials, raw account capability dumps, or OS metadata.

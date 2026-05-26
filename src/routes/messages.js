@@ -29,7 +29,18 @@ export async function handleMessages({ req, res, backend, maxBodyBytes, requestI
   try {
     body = JSON.parse(raw || '{}');
   } catch {
-    throw new AnthropicRequestError('Request body must be valid JSON', { param: 'body', code: 'invalid_json' });
+    const error = new AnthropicRequestError('Request body must be valid JSON', { param: 'body', code: 'invalid_json' });
+    backend.logger?.warn?.('message request rejected', {
+      type: 'api',
+      requestId,
+      status: error.status,
+      error_type: error.type,
+      code: error.code,
+      error_message: error.message,
+      param: error.param,
+      durationMs: Date.now() - startedAt,
+    });
+    throw error;
   }
 
   let ir;
@@ -49,6 +60,17 @@ export async function handleMessages({ req, res, backend, maxBodyBytes, requestI
         code: error.code,
         param: error.param,
         duration_ms: Date.now() - startedAt,
+      });
+      backend.logger?.warn?.('message request rejected', {
+        type: 'api',
+        requestId,
+        model: body.model,
+        status: error.status,
+        error_type: error.type,
+        code: error.code,
+        error_message: error.message,
+        param: error.param,
+        durationMs: Date.now() - startedAt,
       });
       writeJson(res, error.status, anthropicErrorBody(error));
       return;
@@ -85,6 +107,42 @@ export async function handleMessages({ req, res, backend, maxBodyBytes, requestI
     fields: Object.keys(body).sort(),
     ir: requestIRDebugTrace(ir),
   });
+  backend.logger?.info?.('message request started', {
+    type: 'api',
+    requestId,
+    model: body.model,
+    effort: ir.effort || null,
+    raw_effort: rawEffort(body),
+    thinking_enabled: ir.thinking?.type === 'enabled',
+    stream: !!body.stream,
+    turns: Array.isArray(body.messages) ? body.messages.length : 0,
+    chars: estimateMessageChars(body.messages),
+  });
+
+  if (typeof backend.checkModelAllowed === 'function' && body.model) {
+    const decision = await backend.checkModelAllowed(body.model);
+    if (decision && decision.allowed === false) {
+      const blocked = new AnthropicRequestError(decision.reason || `Model ${body.model} is blocked by configuration`, {
+        status: 403,
+        type: 'invalid_request_error',
+        code: decision.code || 'model_blocked',
+      });
+      writeJson(res, blocked.status, anthropicErrorBody(blocked));
+      logDebug(debug, 'model_blocked', { requestId, model: body.model, code: decision.code });
+      backend.logger?.warn?.('message request blocked by model access', {
+        type: 'api',
+        requestId,
+        model: body.model,
+        status: blocked.status,
+        error_type: blocked.type,
+        code: blocked.code,
+        error_message: blocked.message,
+        durationMs: Date.now() - startedAt,
+      });
+      return;
+    }
+  }
+
   const backendBody = requestIRToAnthropicBackendBody(ir);
   const result = validateBackendResult(await backend.messages({
     body: backendBody,
@@ -103,6 +161,7 @@ export async function handleMessages({ req, res, backend, maxBodyBytes, requestI
     trace: result.trace || (tracePath ? { path: tracePath } : null),
     duration_ms: Date.now() - startedAt,
   });
+  backend.recordMessageResult?.(result, { ir, startedAt, requestId });
   await writeMessagesResult({ res, result, ir, requestedStream: !!body.stream, debug, requestId, startedAt });
 }
 
@@ -291,4 +350,26 @@ function backendResultError(result = {}) {
 function logDebug(enabled, event, fields = {}) {
   if (!enabled) return;
   console.log(`[win2claude] ${event} ${JSON.stringify(fields)}`);
+}
+
+function estimateMessageChars(messages = []) {
+  if (!Array.isArray(messages)) return 0;
+  let total = 0;
+  for (const message of messages) {
+    if (typeof message?.content === 'string') {
+      total += message.content.length;
+      continue;
+    }
+    if (Array.isArray(message?.content)) {
+      for (const block of message.content) {
+        if (typeof block?.text === 'string') total += block.text.length;
+      }
+    }
+  }
+  return total;
+}
+
+function rawEffort(body = {}) {
+  const value = body?.output_config?.effort;
+  return typeof value === 'string' ? value : null;
 }

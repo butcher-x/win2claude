@@ -205,6 +205,79 @@ describe('Windsurf account store', () => {
     assert.equal(maskSecret('abcdefghi'), 'abcd...fghi');
   });
 
+  it('persists new scheduling fields while dropping runtime-only fields', async () => {
+    const tmp = await tempPath();
+    try {
+      const store = new WindsurfAccountStore({ path: tmp.path });
+      await store.add({
+        id: 'acc_sched',
+        status: 'active',
+        credentials: { jwt: 'jwt.persisted' },
+        blockedModels: ['claude-opus-4-6'],
+        modelCooldowns: { 'claude-sonnet-4-6': '2026-05-20T00:01:00.000Z' },
+        tierManual: true,
+        errorCount: 2,
+        lastRateLimitAt: '2026-05-20T00:00:00.000Z',
+        _inflight: 99,
+        _rpmHistory: [{ at: 1 }],
+      });
+
+      const reloaded = new WindsurfAccountStore({ path: tmp.path });
+      const [account] = await reloaded.load();
+      assert.deepEqual(account.blockedModels, ['claude-opus-4-6']);
+      assert.equal(account.modelCooldowns['claude-sonnet-4-6'], '2026-05-20T00:01:00.000Z');
+      assert.equal(account.tierManual, true);
+      assert.equal(account.errorCount, 2);
+      assert.equal('_inflight' in account, false);
+      assert.equal('_rpmHistory' in account, false);
+    } finally {
+      await tmp.cleanup();
+    }
+  });
+
+  it('redacts proxy credentials from public account views', () => {
+    const view = publicAccount({
+      id: 'acc_proxy',
+      status: 'active',
+      credentials: { jwt: 'jwt.proxy.value' },
+      metadata: {
+        proxy: {
+          type: 'http',
+          host: '127.0.0.1',
+          port: 8080,
+          username: 'proxy-user',
+          password: 'proxy-secret',
+        },
+      },
+    });
+
+    assert.equal(view.proxy.host, '127.0.0.1');
+    assert.equal(JSON.stringify(view).includes('proxy-secret'), false);
+    assert.equal(JSON.stringify(view).includes('proxy-user'), false);
+  });
+
+  it('reports public RPM runtime from the configured window and tier limits', () => {
+    const now = new Date('2026-05-20T00:00:00Z');
+    const view = publicAccount({
+      id: 'acc_rpm',
+      status: 'active',
+      tier: 'free',
+      credentials: { jwt: 'jwt.rpm.value' },
+      _rpmHistory: [
+        { id: 'old', at: now.getTime() - 120_000 },
+        { id: 'fresh', at: now.getTime() - 1_000 },
+      ],
+    }, {
+      now,
+      rpmWindowMs: 60_000,
+      tierRpm: { free: 3 },
+    });
+
+    assert.equal(view.runtime.rpmUsed, 1);
+    assert.equal(view.runtime.rpmLimit, 3);
+    assert.equal(view.runtime.rpmWindowMs, 60_000);
+  });
+
   it('throws a coded error for damaged JSON instead of clearing accounts', async () => {
     const tmp = await tempPath();
     try {

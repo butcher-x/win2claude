@@ -56,4 +56,74 @@ describe('Windsurf account pool', () => {
     assert.equal(account.credentials.sessionToken, 'session.old');
     assert.equal(account.lastError.type, 'rate_limited');
   });
+
+  it('acquires and releases leases with runtime reservation state', () => {
+    const account = activeAccount({ tier: 'free' });
+    const pool = createWindsurfAccountPool({
+      accounts: [account],
+      clock: () => new Date('2026-05-20T00:00:00Z'),
+    });
+
+    const lease = pool.acquireAccount({ modelUid: 'claude-opus-4-6' });
+
+    assert.equal(lease.account, account);
+    assert.equal(account._inflight, 1);
+    assert.equal(account._rpmHistory.length, 1);
+    pool.releaseLease(lease);
+    assert.equal(account._inflight, 0);
+  });
+
+  it('refunds lease RPM reservations independently from inflight release', () => {
+    const account = activeAccount({ tier: 'free' });
+    const pool = createWindsurfAccountPool({
+      accounts: [account],
+      clock: () => new Date('2026-05-20T00:00:00Z'),
+    });
+    const lease = pool.acquireAccount({ modelUid: 'claude-opus-4-6' });
+
+    assert.equal(pool.refundLeaseReservation(lease), true);
+    assert.equal(account._rpmHistory.length, 0);
+    assert.equal(account._inflight, 1);
+    pool.releaseLease(lease);
+  });
+
+  it('reuses a sticky account for the same caller and model after success', async () => {
+    const first = activeAccount({ id: 'acc_1', lastUsedAt: '2026-05-19T00:00:00Z' });
+    const second = activeAccount({ id: 'acc_2', lastUsedAt: null });
+    const pool = createWindsurfAccountPool({
+      accounts: [first, second],
+      stickySession: true,
+      clock: () => new Date('2026-05-20T00:00:00Z'),
+    });
+    const lease = pool.acquireAccount({ callerKey: 'caller-a', modelUid: 'claude-opus-4-6' });
+    await pool.recordSuccess(lease);
+    pool.releaseLease(lease);
+
+    const sticky = pool.acquireAccount({ callerKey: 'caller-a', modelUid: 'claude-opus-4-6' });
+
+    assert.equal(sticky.account.id, lease.account.id);
+    assert.equal(sticky.stickyHit, true);
+    pool.releaseLease(sticky);
+  });
+
+  it('preserves runtime reservations when store-backed accounts reload', async () => {
+    const stored = [activeAccount({ id: 'acc_store_runtime', tier: 'free' })];
+    const pool = createWindsurfAccountPool({
+      accountStore: {
+        async list() {
+          return stored.map(account => JSON.parse(JSON.stringify(account)));
+        },
+      },
+      clock: () => new Date('2026-05-20T00:00:00Z'),
+    });
+    await pool.loadAccounts();
+    const lease = pool.acquireAccount({ modelUid: 'claude-opus-4-6' });
+
+    await pool.loadAccounts();
+
+    assert.equal(pool.accounts[0]._inflight, 1);
+    assert.equal(pool.accounts[0]._rpmHistory.length, 1);
+    pool.releaseLease(lease);
+    assert.equal(pool.accounts[0]._inflight, 0);
+  });
 });

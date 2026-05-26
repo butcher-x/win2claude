@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
+import { accountRuntimeSummary } from './windsurf-account-scheduler.js';
 
 export const DEFAULT_ACCOUNT_STORE_PATH = '.win2claude/accounts.json';
 
@@ -120,6 +121,13 @@ export class WindsurfAccountStore {
         lastError: input.lastError || null,
         lastProbeAt: input.lastProbeAt || null,
         cooldownUntil: input.cooldownUntil || null,
+        modelCooldowns: normalizeObject(input.modelCooldowns),
+        blockedModels: normalizeStringList(input.blockedModels),
+        tierManual: Boolean(input.tierManual),
+        errorCount: Number.isInteger(input.errorCount) ? input.errorCount : 0,
+        lastRateLimitAt: input.lastRateLimitAt || null,
+        lastAuthErrorAt: input.lastAuthErrorAt || null,
+        lastTransientErrorAt: input.lastTransientErrorAt || null,
         metadata: input.metadata || null,
       });
       const index = this._accounts.findIndex(item => item.id === account.id);
@@ -156,9 +164,9 @@ export class WindsurfAccountStore {
     });
   }
 
-  async publicList() {
+  async publicList(options = {}) {
     const accounts = await this.list();
-    return accounts.map(publicAccount);
+    return accounts.map(account => publicAccount(account, options));
   }
 
   async ensureLoaded() {
@@ -177,7 +185,7 @@ export class WindsurfAccountStore {
   }
 }
 
-export function publicAccount(account = {}) {
+export function publicAccount(account = {}, options = {}) {
   const credentials = account.credentials || {};
   const tokenValue = account.jwt
     || credentials.jwt
@@ -191,6 +199,7 @@ export function publicAccount(account = {}) {
     || credentials.auth1Token
     || credentials.access_token
     || credentials.refresh_token;
+  const runtime = accountRuntimeSummary(account, options);
   return {
     id: account.id,
     email: account.email || credentials.email || null,
@@ -206,6 +215,21 @@ export function publicAccount(account = {}) {
     lastError: account.lastError || null,
     lastProbeAt: account.lastProbeAt || null,
     cooldownUntil: account.cooldownUntil || null,
+    modelCooldowns: publicModelCooldowns(account.modelCooldowns),
+    blockedModels: Array.isArray(account.blockedModels) ? [...account.blockedModels] : [],
+    tierManual: Boolean(account.tierManual),
+    errorCount: Number.isInteger(account.errorCount) ? account.errorCount : 0,
+    lastRateLimitAt: account.lastRateLimitAt || null,
+    lastAuthErrorAt: account.lastAuthErrorAt || null,
+    lastTransientErrorAt: account.lastTransientErrorAt || null,
+    runtime: {
+      inflight: runtime.inflight,
+      rpmUsed: runtime.rpmUsed,
+      rpmLimit: runtime.rpmLimit,
+      rpmWindowMs: runtime.rpmWindowMs,
+      stickyHit: runtime.stickyHit,
+    },
+    proxy: publicProxy(account.proxy || account.metadata?.proxy || null),
     keyPrefix: maskSecret(tokenValue),
     apiKey_masked: maskSecret(credentials.api_key || credentials.apiKey || account.apiKey),
     token_masked: maskSecret(credentials.token || credentials.sessionToken || account.sessionToken || credentials.jwt || account.jwt),
@@ -236,6 +260,13 @@ function normalizeAccount(input = {}) {
     lastError: input.lastError || null,
     lastProbeAt: input.lastProbeAt || null,
     cooldownUntil: input.cooldownUntil || null,
+    modelCooldowns: normalizeObject(input.modelCooldowns),
+    blockedModels: normalizeStringList(input.blockedModels),
+    tierManual: Boolean(input.tierManual),
+    errorCount: Number.isInteger(input.errorCount) ? input.errorCount : 0,
+    lastRateLimitAt: input.lastRateLimitAt || null,
+    lastAuthErrorAt: input.lastAuthErrorAt || null,
+    lastTransientErrorAt: input.lastTransientErrorAt || null,
     metadata: input.metadata || null,
     ...(input.userId ? { userId: input.userId } : {}),
     ...(input.jwt ? { jwt: input.jwt } : {}),
@@ -256,10 +287,41 @@ function mergeAccountUpdate(current = {}, patch = {}, updatedAt) {
     metadata: patch.metadata
       ? { ...(current.metadata || {}), ...patch.metadata }
       : current.metadata,
+    modelCooldowns: patch.replaceModelCooldowns
+      ? normalizeObject(patch.modelCooldowns)
+      : (patch.modelCooldowns
+      ? { ...(current.modelCooldowns || {}), ...patch.modelCooldowns }
+      : current.modelCooldowns),
     updatedAt: patch.updatedAt || updatedAt,
     revision: nextRevision(current, patch),
   });
   return out;
+}
+
+function normalizeObject(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? { ...value } : {};
+}
+
+function normalizeStringList(value) {
+  return Array.isArray(value) ? [...new Set(value.filter(item => typeof item === 'string' && item.length > 0))] : [];
+}
+
+function publicModelCooldowns(value = {}) {
+  const out = {};
+  for (const [modelUid, until] of Object.entries(value || {})) {
+    if (typeof modelUid === 'string' && modelUid && typeof until === 'string') out[modelUid] = until;
+  }
+  return out;
+}
+
+function publicProxy(value = null) {
+  if (!value || typeof value !== 'object') return null;
+  return {
+    type: value.type || null,
+    host: value.host || null,
+    port: value.port || null,
+    username: value.username ? maskSecret(String(value.username)) : null,
+  };
 }
 
 function nextRevision(current = null, patch = {}) {

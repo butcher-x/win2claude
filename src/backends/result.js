@@ -44,6 +44,23 @@ export function streamHandlerResult(status = 200, headers = {}, handler, meta = 
   });
 }
 
+/**
+ * SSE-flavoured stream handler. Sets text/event-stream headers + no-cache +
+ * X-Accel-Buffering: no by default so reverse proxies (nginx) don't buffer.
+ *
+ * @returns {BackendResult}
+ */
+export function sseResult(handler, headers = {}, meta = null) {
+  const sseHeaders = {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache, no-transform',
+    'x-accel-buffering': 'no',
+    connection: 'keep-alive',
+    ...(headers && typeof headers === 'object' ? headers : {}),
+  };
+  return streamHandlerResult(200, sseHeaders, handler, meta);
+}
+
 export function validateBackendResult(result, options = {}) {
   const allowedKinds = new Set(options.allowedKinds || RESULT_KINDS);
   if (!result || typeof result !== 'object' || Array.isArray(result)) {

@@ -7,8 +7,12 @@ import {
 } from './protocol/anthropic/errors.js';
 import { createModelBackend } from './backends/registry.js';
 import { setCommonHeaders, writeJson } from './http/response.js';
+import { checkAuth } from './auth/dashboard-auth.js';
 import { routeAuth } from './routes/auth.js';
 import { routeDashboard } from './routes/dashboard.js';
+import { routeDashboardConfig } from './routes/dashboard-config.js';
+import { routeDashboardImport } from './routes/dashboard-import.js';
+import { routeDashboardStats } from './routes/dashboard-stats.js';
 import { handleMessages } from './routes/messages.js';
 import { handleModels } from './routes/models.js';
 
@@ -21,7 +25,7 @@ export function createProxyServer(options = {}) {
   const traceDir = options.traceDir ?? process.env.WIN2CLAUDE_TRACE_DIR;
   const backend = createModelBackend(options);
 
-  return http.createServer(async (req, res) => {
+  const server = http.createServer(async (req, res) => {
     const requestId = req.headers['x-request-id'] || `req_${randomUUID()}`;
     try {
       setCommonHeaders(res, requestId);
@@ -38,7 +42,28 @@ export function createProxyServer(options = {}) {
         return;
       }
 
-      if (await routeDashboard({ url, req, res, backend, maxBodyBytes })) {
+      const dashboardAuth = { bindAddress: dashboardBindAddress(server, options) };
+      if (isDashboardRequest(url, req) && !isDashboardAuthStatusRequest(url, req)) {
+        const auth = await checkAuth(req, { backend, ...dashboardAuth });
+        if (!auth.ok) {
+          writeJson(res, auth.status, auth.body);
+          return;
+        }
+      }
+
+      if (await routeDashboard({ url, req, res, backend, maxBodyBytes, dashboardAuth })) {
+        return;
+      }
+
+      if (await routeDashboardConfig({ url, req, res, backend, maxBodyBytes })) {
+        return;
+      }
+
+      if (await routeDashboardImport({ url, req, res, backend, maxBodyBytes })) {
+        return;
+      }
+
+      if (await routeDashboardStats({ url, req, res, backend, maxBodyBytes })) {
         return;
       }
 
@@ -65,6 +90,25 @@ export function createProxyServer(options = {}) {
       writeJson(res, normalized.status, anthropicErrorBody(normalized));
     }
   });
+  return server;
+}
+
+function isDashboardRequest(url, req) {
+  if (req.method === 'OPTIONS') return false;
+  return url.pathname === '/'
+    || url.pathname === '/dashboard'
+    || url.pathname.startsWith('/dashboard/');
+}
+
+function isDashboardAuthStatusRequest(url, req) {
+  return req.method === 'GET' && url.pathname === '/dashboard/api/auth';
+}
+
+function dashboardBindAddress(server, options = {}) {
+  if (options.dashboardBindAddress) return options.dashboardBindAddress;
+  const address = server.address();
+  if (address && typeof address === 'object') return address.address;
+  return process.env.HOST || process.env.WIN2CLAUDE_HOST || '127.0.0.1';
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

@@ -71,6 +71,8 @@ export function anthropicToIR(body, options = {}) {
     effort: outputConfig?.effort ?? null,
     stop_sequences: Array.isArray(body?.stop_sequences) ? [...body.stop_sequences] : [],
     headers: headerValidation.headers,
+    metadata: normalizeMetadata(body?.metadata),
+    controls: {},
     unsupported,
     mappings,
     validation,
@@ -90,6 +92,11 @@ export function anthropicToIR(body, options = {}) {
   }
 
   return { ir, validation };
+}
+
+function normalizeMetadata(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  return { ...value };
 }
 
 export function anthropicToRequestIR(body, headers = {}, options = {}) {

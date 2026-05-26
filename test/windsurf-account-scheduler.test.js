@@ -4,7 +4,10 @@ import {
   ACCOUNT_STATUS,
   WindsurfAccountScheduler,
   accountCounts,
+  isDroughtMode,
+  isModelAllowedForAccount,
   isSelectableAccount,
+  quotaScore,
   retryAfterToMs,
 } from '../src/backends/windsurf-account-scheduler.js';
 
@@ -98,5 +101,96 @@ describe('Windsurf account scheduler', () => {
     Object.assign(first, scheduler.recordSuccess(first, NOW));
     const second = scheduler.selectAccount(accounts);
     assert.notEqual(second.id, first.id);
+  });
+
+  it('reserves RPM and inflight when an account is acquired', () => {
+    const scheduler = new WindsurfAccountScheduler({ clock: () => NOW, tierRpm: { unknown: 1 } });
+    const account = { id: 'a', status: 'active', tier: 'unknown' };
+
+    const reservationId = scheduler.reserveAccount(account, NOW);
+
+    assert.equal(account._inflight, 1);
+    assert.equal(account._rpmHistory.length, 1);
+    assert.equal(isSelectableAccount(account, NOW, { tierRpm: scheduler.tierRpm }), false);
+    assert.equal(scheduler.refundReservation(account, reservationId, NOW), true);
+    assert.equal(account._rpmHistory.length, 0);
+    scheduler.releaseAccount(account);
+    assert.equal(account._inflight, 0);
+  });
+
+  it('keeps active account counts separate from temporary RPM eligibility', () => {
+    const scheduler = new WindsurfAccountScheduler({ clock: () => NOW, tierRpm: { unknown: 1 } });
+    const account = { id: 'a', status: 'active', tier: 'unknown' };
+
+    scheduler.reserveAccount(account, NOW);
+
+    assert.deepEqual(accountCounts([account], NOW, {
+      detailed: true,
+      tierRpm: scheduler.tierRpm,
+      rpmWindowMs: scheduler.rpmWindowMs,
+    }), {
+      total: 1,
+      active: 1,
+      error: 0,
+      eligible: 0,
+      model_limited: 0,
+    });
+  });
+
+  it('balances inflight accounts before LRU', () => {
+    const scheduler = new WindsurfAccountScheduler({ clock: () => NOW });
+    const busy = { id: 'busy', status: 'active', lastUsedAt: '2026-05-19T00:00:00Z', _inflight: 2 };
+    const idle = { id: 'idle', status: 'active', lastUsedAt: '2026-05-20T00:00:00Z', _inflight: 0 };
+
+    assert.equal(scheduler.selectAccount([busy, idle]).id, 'idle');
+  });
+
+  it('cleans stale inflight reservations without touching fresh ones', () => {
+    const scheduler = new WindsurfAccountScheduler({ clock: () => NOW, staleInflightMs: 1_000 });
+    const old = { id: 'old', _inflight: 2, _inflightAt: NOW.getTime() - 5_000 };
+    const fresh = { id: 'fresh', _inflight: 1, _inflightAt: NOW.getTime() };
+
+    assert.equal(scheduler.cleanupStaleInflight([old, fresh], NOW), 1);
+    assert.equal(old._inflight, 0);
+    assert.equal(fresh._inflight, 1);
+  });
+
+  it('filters by model capability, blocklist, and model cooldown', () => {
+    const account = {
+      id: 'a',
+      status: 'active',
+      capabilities: { models: ['claude-opus-4-6'] },
+      blockedModels: ['claude-opus-4-6-thinking'],
+      modelCooldowns: { 'claude-opus-4-6': '2026-05-20T00:01:00Z' },
+    };
+
+    assert.equal(isModelAllowedForAccount(account, 'claude-opus-4-6'), true);
+    assert.equal(isModelAllowedForAccount(account, 'claude-sonnet-4-6'), false);
+    assert.equal(isModelAllowedForAccount(account, 'claude-opus-4-6-thinking'), false);
+    assert.equal(isSelectableAccount(account, NOW, { modelUid: 'claude-opus-4-6' }), false);
+    assert.equal(isSelectableAccount(account, NOW, { modelUid: 'claude-sonnet-4-6' }), false);
+  });
+
+  it('records model rate limits without account-wide cooldown', () => {
+    const scheduler = new WindsurfAccountScheduler({ clock: () => NOW });
+    const updated = scheduler.recordRateLimit({ id: 'a', status: 'active' }, '5', NOW, null, { modelUid: 'claude-opus-4-6' });
+
+    assert.equal(updated.status, 'active');
+    assert.equal(updated.cooldownUntil || null, null);
+    assert.equal(updated.modelCooldowns['claude-opus-4-6'], '2026-05-20T00:00:05.000Z');
+  });
+
+  it('scores quota and enters drought only when all known eligible accounts are low', () => {
+    assert.equal(quotaScore({ credits: { dailyPercent: 20, weeklyPercent: 8 } }), 8);
+    assert.equal(quotaScore({}), 100);
+    assert.equal(isDroughtMode([{ id: 'a', status: 'active' }], { now: NOW }), false);
+    assert.equal(isDroughtMode([
+      { id: 'a', status: 'active', credits: { weeklyPercent: 4 } },
+      { id: 'b', status: 'active', credits: { dailyPercent: 3, weeklyPercent: 4 } },
+    ], { now: NOW, threshold: 5 }), true);
+    assert.equal(isDroughtMode([
+      { id: 'a', status: 'active', credits: { weeklyPercent: 4 } },
+      { id: 'b', status: 'active', credits: { weeklyPercent: 6 } },
+    ], { now: NOW, threshold: 5 }), false);
   });
 });

@@ -75,6 +75,18 @@ export function initAccountsDashboard() {
         setMessage('正在刷新余额...');
         await api(`/dashboard/api/accounts/${encodeURIComponent(id)}/refresh-credits`, { method: 'POST' });
         setMessage('余额刷新完成', 'ok');
+      } else if (action === 'reset-errors') {
+        await api(`/dashboard/api/accounts/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ resetErrors: true }),
+        });
+        setMessage('错误状态已重置', 'ok');
+      } else if (action === 'clear-cooldowns') {
+        await api(`/dashboard/api/accounts/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ clearCooldowns: true }),
+        });
+        setMessage('冷却已清空', 'ok');
       }
       await reloadAccountViews();
     } catch (err) {

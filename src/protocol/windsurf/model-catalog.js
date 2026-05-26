@@ -91,6 +91,8 @@ const UID_ALIASES = Object.freeze({
   'claude-opus-4-6': 'claude-opus-4.6',
   'claude-opus-4-6-thinking': 'claude-opus-4.6-thinking',
   'claude-opus-4-7': 'claude-opus-4.7',
+  'claude-opus-4-7[1m]': 'claude-opus-4.7',
+  'claude-opus-4.7[1m]': 'claude-opus-4.7',
 });
 
 const KNOWN_WIND_MODEL_UIDS = new Set(
@@ -176,6 +178,23 @@ export function resolveWindModel(modelName, options = {}) {
     effort_applied: !!effortModelUid,
     effort_reason: effort && !effortModelUid ? 'no_windsurf_effort_uid' : null,
     source: STATIC_MODEL_SOURCE,
+  };
+}
+
+export function fallbackModelHint(windModel = {}) {
+  const uid = String(windModel.modelUid || windModel.windsurf_uid || '');
+  const effort = inferEffortFromWindUid(uid) || windModel.effort || null;
+  const order = ['low', 'medium', 'high', 'xhigh', 'max'];
+  const index = order.indexOf(effort);
+  if (index <= 0) return null;
+  const fallbackEffort = order[index - 1];
+  const fallbackUid = uid.replace(new RegExp(`(^|-)${effort}(-thinking)?($|-)`, 'i'), `$1${fallbackEffort}$2$3`);
+  if (!fallbackUid || fallbackUid === uid) return null;
+  return {
+    model: fallbackUid,
+    windsurf_uid: fallbackUid,
+    effort: fallbackEffort,
+    reason: 'account_pool_rate_limited',
   };
 }
 

@@ -25,7 +25,7 @@ export async function traceAttemptInfo(trace, info) {
   });
 }
 
-export async function traceUpstreamRequest(trace, { url, method, headers, payload, compressedPayload, body }) {
+export async function traceUpstreamRequest(trace, { url, method, headers, payload, compressedPayload, body, proxy = null, accountId = null }) {
   if (!trace?.dir) return;
   const requestDir = join(trace.dir, 'request');
   await mkdir(requestDir, { recursive: true, mode: 0o700 });
@@ -37,6 +37,8 @@ export async function traceUpstreamRequest(trace, { url, method, headers, payloa
       payload_bytes: Buffer.byteLength(payload || Buffer.alloc(0)),
       compressed_payload_bytes: Buffer.byteLength(compressedPayload || Buffer.alloc(0)),
       body_bytes: Buffer.byteLength(body || Buffer.alloc(0)),
+      account_id: accountId,
+      proxy,
     }),
     writeFile(join(requestDir, 'payload.pb'), Buffer.from(payload || []), { mode: 0o600 }),
     writeFile(join(requestDir, 'payload.gzip'), Buffer.from(compressedPayload || []), { mode: 0o600 }),

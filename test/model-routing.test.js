@@ -59,6 +59,11 @@ describe('backend model routing', () => {
     assert.equal(dashed.ok, true);
     assert.equal(dashed.externalModel, 'claude-opus-4.7');
     assert.equal(dashed.modelUid, 'claude-opus-4-7-medium');
+
+    const claudeCodeOneMillion = resolveWindModel('claude-opus-4-7[1m]');
+    assert.equal(claudeCodeOneMillion.ok, true);
+    assert.equal(claudeCodeOneMillion.externalModel, 'claude-opus-4.7');
+    assert.equal(claudeCodeOneMillion.modelUid, 'claude-opus-4-7-medium');
   });
 
   it('exposes static catalog metadata separately from account availability', () => {
