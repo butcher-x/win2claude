@@ -343,20 +343,18 @@ describe('MVP proxy server', () => {
     });
   });
 
-  it('rejects sampling controls before backend execution', async () => {
-    for (const [field, value] of Object.entries({ temperature: 0, top_p: 0.8, top_k: 40 })) {
-      let hit = false;
-      await withServer(async () => {
-        hit = true;
+  it('accepts sampling controls but does not forward them to the backend contract', async () => {
+    let backendBody = null;
+    await withServer(async ({ body }) => {
+      backendBody = body;
         return { kind: 'json', status: 200, body: makeMessage([{ type: 'text', text: 'should not run' }]) };
-      }, async (base) => {
-        const res = await post(base, baseBody({ [field]: value }));
-        assert.equal(res.status, 400);
-        assert.equal(res.json.error.code, 'unsupported_field');
-        assert.equal(res.json.error.param, field);
-        assert.equal(hit, false);
-      });
-    }
+    }, async (base) => {
+      const res = await post(base, baseBody({ temperature: 0, top_p: 0.8, top_k: 40 }));
+      assert.equal(res.status, 200);
+      assert.equal(Object.hasOwn(backendBody, 'temperature'), false);
+      assert.equal(Object.hasOwn(backendBody, 'top_p'), false);
+      assert.equal(Object.hasOwn(backendBody, 'top_k'), false);
+    });
   });
 
   it('maps output usage at the requested max_tokens limit to max_tokens stop_reason', async () => {

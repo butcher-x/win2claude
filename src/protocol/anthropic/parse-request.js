@@ -25,7 +25,7 @@ export function anthropicToIR(body, options = {}) {
   }
   mappings.push(mapping('headers.auth', MAPPING_STATUS.LOCAL_ONLY, 'backend caller/account isolation'));
 
-  const { unsupported, outputConfig } = classifyBodyFields(body, validation, mappings);
+  const { unsupported, outputConfig, sampling } = classifyBodyFields(body, validation, mappings);
 
   const declaredToolNames = new Set(
     (Array.isArray(body?.tools) ? body.tools : [])
@@ -72,7 +72,7 @@ export function anthropicToIR(body, options = {}) {
     stop_sequences: Array.isArray(body?.stop_sequences) ? [...body.stop_sequences] : [],
     headers: headerValidation.headers,
     metadata: normalizeMetadata(body?.metadata),
-    controls: {},
+    controls: { sampling },
     unsupported,
     mappings,
     validation,

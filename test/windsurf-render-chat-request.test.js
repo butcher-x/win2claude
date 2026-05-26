@@ -4,6 +4,7 @@ import { anthropicToRequestIR } from '../src/protocol/anthropic/parse-request.js
 import { resolveWindModel } from '../src/protocol/windsurf/model-catalog.js';
 import { renderChatRequest } from '../src/protocol/windsurf/render-chat-request.js';
 import {
+  WIRE_TYPE_FIXED64,
   WIRE_TYPE_LENGTH_DELIMITED,
   WIRE_TYPE_VARINT,
   getAllFields,
@@ -50,6 +51,11 @@ function fieldNumbers(fields) {
   return fields.map(field => field.field);
 }
 
+function readDoubleField(fields, field) {
+  const item = getField(fields, field, WIRE_TYPE_FIXED64);
+  return item ? item.value.readDoubleLE(0) : null;
+}
+
 describe('Windsurf GetChatMessage request renderer', () => {
   it('renders a text-only IR into the expected top-level fields', () => {
     const { payload, debug } = render({
@@ -93,6 +99,23 @@ describe('Windsurf GetChatMessage request renderer', () => {
     assert.equal(readStringField(history, 3), 'hello');
     assert.equal(debug.history_count, 1);
     assert.equal(debug.tool_count, 0);
+  });
+
+  it('keeps captured Windsurf sampling defaults when caller sampling controls are present', () => {
+    const { payload, ir } = render({
+      model: 'claude-haiku-4-5-20251001',
+      max_tokens: 128,
+      temperature: 0,
+      top_p: 0.8,
+      top_k: 40,
+      messages: [{ role: 'user', content: 'hello' }],
+    });
+
+    const options = readMessageField(parseFields(payload), 8);
+    assert.deepEqual(ir.controls.sampling, { temperature: 0, top_p: 0.8, top_k: 40 });
+    assert.equal(readDoubleField(options, 5), 0.4);
+    assert.equal(readDoubleField(options, 6), 0.4);
+    assert.equal(Number(getField(options, 7, WIRE_TYPE_VARINT).value), 50);
   });
 
   it('filters Claude Code identity system prompts before forwarding to Windsurf', () => {

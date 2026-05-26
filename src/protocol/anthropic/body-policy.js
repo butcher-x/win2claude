@@ -7,13 +7,15 @@ import { MAPPING_STATUS, mapping } from '../ir/mapping.js';
 const BODY_FIELD_SET = new Set(BODY_FIELDS);
 const UNSUPPORTED_BODY_FIELD_SET = new Set(UNSUPPORTED_BODY_FIELDS);
 const EFFORT_LEVELS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+const SAMPLING_BODY_FIELDS = new Set(['temperature', 'top_p', 'top_k']);
 
 export function classifyBodyFields(body, validation, mappings) {
   const unsupported = [];
   let outputConfig = null;
+  const sampling = {};
 
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
-    return { unsupported, outputConfig };
+    return { unsupported, outputConfig, sampling };
   }
 
   for (const key of Object.keys(body)) {
@@ -46,6 +48,11 @@ export function classifyBodyFields(body, validation, mappings) {
       handleOutputFormatHint(key, mappings);
       continue;
     }
+    if (SAMPLING_BODY_FIELDS.has(key)) {
+      const value = normalizeSamplingControl(key, body[key], validation, mappings);
+      if (value !== undefined) sampling[key] = value;
+      continue;
+    }
     if (UNSUPPORTED_BODY_FIELD_SET.has(key)) {
       unsupported.push(key);
       validation.errors.push({
@@ -57,7 +64,7 @@ export function classifyBodyFields(body, validation, mappings) {
     }
   }
 
-  return { unsupported, outputConfig };
+  return { unsupported, outputConfig, sampling };
 }
 
 function handleContextManagement(mappings) {
@@ -90,6 +97,29 @@ function handleOutputConfig(value, validation, mappings) {
 
 function handleOutputFormatHint(key, mappings) {
   mappings.push(mapping(`body.${key}`, MAPPING_STATUS.LOCAL_ONLY, 'Anthropic structured output hint ignored by proxy', 'not forwarded to Windsurf'));
+}
+
+function normalizeSamplingControl(key, value, validation, mappings) {
+  const path = `body.${key}`;
+  const invalid = (code, message) => {
+    validation.errors.push({ path: key, code, message });
+    mappings.push(mapping(path, MAPPING_STATUS.UNSUPPORTED, 'none', 'invalid sampling control'));
+    return undefined;
+  };
+
+  if (key === 'top_k') {
+    if (!Number.isInteger(value) || value < 0) {
+      return invalid('invalid_top_k', 'top_k must be a non-negative integer');
+    }
+    mappings.push(mapping(path, MAPPING_STATUS.LOCAL_ONLY, 'Anthropic sampling control ignored by proxy', 'Windsurf sampling fields are unverified; generation options stay at captured defaults'));
+    return value;
+  }
+
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) {
+    return invalid(`invalid_${key}`, `${key} must be a number between 0 and 1`);
+  }
+  mappings.push(mapping(path, MAPPING_STATUS.LOCAL_ONLY, 'Anthropic sampling control ignored by proxy', 'Windsurf sampling fields are unverified; generation options stay at captured defaults'));
+  return value;
 }
 
 export function handleCacheControl(path, mappings) {

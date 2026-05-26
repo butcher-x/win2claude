@@ -240,12 +240,31 @@ describe('Anthropic request parser', () => {
     );
   });
 
-  it('rejects sampling controls instead of local no-op mappings', () => {
-    for (const [field, value] of Object.entries({
-      user_profile_id: 'profile-1',
+  it('keeps supported sampling controls local until Windsurf mapping is proven', () => {
+    const { ir } = anthropicToIR(base({
       temperature: 0,
       top_p: 0.8,
       top_k: 40,
+    }), { requestId: 'test' });
+    assert.deepEqual(ir.controls.sampling, {
+      temperature: 0,
+      top_p: 0.8,
+      top_k: 40,
+    });
+    for (const field of ['temperature', 'top_p', 'top_k']) {
+      assert.equal(ir.unsupported.includes(field), false);
+      assert.equal(ir.mappings.some(m => (
+        m.path === `body.${field}`
+        && m.status === 'local-only'
+        && m.target === 'Anthropic sampling control ignored by proxy'
+      )), true);
+    }
+  });
+
+  it('rejects unsupported sampling and caller profile controls', () => {
+    for (const [field, value] of Object.entries({
+      user_profile_id: 'profile-1',
+      sampling: { temperature: 0 },
     })) {
       assert.throws(
         () => anthropicToIR(base({ [field]: value }), { requestId: 'test' }),
@@ -254,6 +273,24 @@ describe('Anthropic request parser', () => {
           error.code === 'unsupported_field' &&
           error.param === field &&
           error.message.includes(`body.${field}`)
+        ),
+        field,
+      );
+    }
+  });
+
+  it('rejects invalid sampling values', () => {
+    for (const [field, value] of Object.entries({
+      temperature: 1.1,
+      top_p: -0.1,
+      top_k: 1.5,
+    })) {
+      assert.throws(
+        () => anthropicToIR(base({ [field]: value }), { requestId: 'test' }),
+        error => (
+          error instanceof AnthropicRequestError &&
+          error.code === `invalid_${field}` &&
+          error.param === field
         ),
         field,
       );

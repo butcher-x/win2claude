@@ -180,7 +180,7 @@ claude-opus-4.7
 }
 ```
 
-当前仍然属于 `unsupported` 的例子，是那些没有 Windsurf 映射的采样/供应商控制字段，例如 `temperature`、`top_p`、`top_k`、`sampling`、`service_tier`、`speed`、`mcp_servers`、`container`、`inference_geo`、`user_profile_id`。
+当前仍然属于 `unsupported` 的例子，是那些没有 Windsurf 映射的供应商控制字段，例如 `sampling`、`service_tier`、`speed`、`mcp_servers`、`container`、`inference_geo`、`user_profile_id`。Claude Code 可能会在子代理请求里发送 `temperature`、`top_p`、`top_k`；这些字段会被接受并记录为 local-only，但不会转写到 Windsurf generation options。抓包只证明 Windsurf 固定发送 `0.4/0.4/50`，不能把这些字段当作已支持的可调采样参数。
 
 ## Current Backend Status
 

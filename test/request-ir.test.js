@@ -153,6 +153,22 @@ describe('Canonical request IR', () => {
     assert.equal(ir.mappings.some(m => m.path === 'body.output_format' && m.status === 'local-only'), true);
   });
 
+  it('keeps sampling controls local instead of rendering them into the backend body', () => {
+    const ir = anthropicToRequestIR(base({
+      temperature: 0,
+      top_p: 0.8,
+      top_k: 40,
+    }), {
+      'x-api-key': 'secret-key',
+      'anthropic-version': '2023-06-01',
+    }, { requestId: 'request-ir' });
+    const body = requestIRToAnthropicBackendBody(ir);
+    assert.deepEqual(ir.controls.sampling, { temperature: 0, top_p: 0.8, top_k: 40 });
+    assert.equal(Object.hasOwn(body, 'temperature'), false);
+    assert.equal(Object.hasOwn(body, 'top_p'), false);
+    assert.equal(Object.hasOwn(body, 'top_k'), false);
+  });
+
   it('drops cache_control from backend bodies without rejecting the request', () => {
     const ir = anthropicToRequestIR(base({
       cache_control: { type: 'ephemeral' },

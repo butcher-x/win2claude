@@ -20,7 +20,7 @@ import { redact } from '../trace/redact.js';
  * @property {string[]} present_fields
  * @property {Array<Object>} mappings
  * @property {Object} headers
- * @property {Object} controls
+ * @property {{sampling?: {temperature?: number, top_p?: number, top_k?: number}}} controls
  * @property {Object|null} metadata
  */
 
@@ -110,6 +110,7 @@ export function requestIRDebugTrace(ir) {
     present_fields: ir.present_fields,
     headers: ir.headers,
     metadata: ir.metadata || null,
+    controls: ir.controls || {},
     mapping_count: ir.mappings?.length || 0,
     mappings: ir.mappings || [],
     validation: ir.validation,

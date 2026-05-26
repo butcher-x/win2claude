@@ -114,6 +114,10 @@ export async function handleMessages({ req, res, backend, maxBodyBytes, requestI
     effort: ir.effort || null,
     raw_effort: rawEffort(body),
     thinking_enabled: ir.thinking?.type === 'enabled',
+    temperature: ir.controls?.sampling?.temperature ?? null,
+    top_p: ir.controls?.sampling?.top_p ?? null,
+    top_k: ir.controls?.sampling?.top_k ?? null,
+    sampling_ignored: hasSamplingControls(ir.controls?.sampling) ? true : null,
     stream: !!body.stream,
     turns: Array.isArray(body.messages) ? body.messages.length : 0,
     chars: estimateMessageChars(body.messages),
@@ -372,4 +376,9 @@ function estimateMessageChars(messages = []) {
 function rawEffort(body = {}) {
   const value = body?.output_config?.effort;
   return typeof value === 'string' ? value : null;
+}
+
+function hasSamplingControls(value) {
+  if (!value || typeof value !== 'object') return false;
+  return value.temperature !== undefined || value.top_p !== undefined || value.top_k !== undefined;
 }

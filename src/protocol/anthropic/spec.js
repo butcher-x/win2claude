@@ -46,9 +46,6 @@ export const UNSUPPORTED_BODY_FIELDS = Object.freeze([
   'sampling',
   'service_tier',
   'speed',
-  'temperature',
-  'top_k',
-  'top_p',
   'user_profile_id',
 ]);
 
